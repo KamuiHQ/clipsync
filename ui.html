@@ -172,6 +172,15 @@
   .chip.on { background: var(--accent); color: #fff; }
   .version { text-align: center; padding: 16px 0 2px; font-size: 11px; color: var(--faint); }
 
+  .banner {
+    display: flex; align-items: center; gap: 10px; margin: 0 12px 8px; padding: 9px 10px 9px 12px;
+    border-radius: 9px; background: rgba(255, 159, 10, 0.16); border: 0.5px solid rgba(255, 159, 10, 0.35);
+    font-size: 12.5px;
+  }
+  .banner[hidden] { display: none; }
+  .banner > div { flex: 1; min-width: 0; }
+  .banner b { display: block; font-weight: 600; }
+  .banner span { color: var(--dim); font-size: 11.5px; }
   .toast {
     position: absolute; left: 50%; bottom: 46px; transform: translate(-50%, 8px);
     padding: 6px 12px; border-radius: 8px; background: rgba(0, 0, 0, 0.75); color: #fff; font-size: 12px;
@@ -200,6 +209,10 @@
       <div class="tab" data-f="text">Текст</div>
       <div class="tab" data-f="image">Картинки</div>
       <div class="tab" data-f="files">Файлы</div>
+    </div>
+    <div class="banner" id="accessBanner" hidden>
+      <div><b>Горячая клавиша не работает</b><span>Дай ClipSync «Универсальный доступ» в настройках Mac</span></div>
+      <button class="btn primary" id="accessBtn">Открыть</button>
     </div>
     <div class="list" id="list"></div>
     <div class="foot" id="foot"></div>
@@ -385,6 +398,7 @@ function reload() { if (api()) api().get_items().then(r => { items = r; render(t
 
 function setStatus(st) {
   status = st;
+  $("accessBanner").hidden = st.access !== false;
   $("dot").className = "dot" + (st.paused ? " paused" : st.online ? " on" : "");
   $("statusText").textContent = st.paused ? "Пауза" : st.online ? st.label : "Нет связи";
   if (!$("settingsView").hidden) { const el = $("syncState"); if (el) el.innerHTML = syncStateHtml(); }
@@ -554,6 +568,7 @@ window.app = {
 // ================= события
 q.addEventListener("input", () => render());
 $("gear").addEventListener("click", openSettings);
+$("accessBtn").addEventListener("click", () => { if (api()) api().open_access(); });
 $("back").addEventListener("click", closeSettings);
 $("tabs").addEventListener("click", e => {
   const t = e.target.closest(".tab"); if (!t) return;

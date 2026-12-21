@@ -70,7 +70,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -1004,6 +1004,27 @@ WIN_W = 480
 WIN_H = 560
 
 
+ACCESS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
+
+def access_ok():
+    """Mac: есть ли у ClipSync «Универсальный доступ» (без него не работает горячая клавиша)."""
+    if not MAC:
+        return True
+    try:
+        import ctypes
+        lib = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        lib.AXIsProcessTrusted.restype = ctypes.c_bool
+        return bool(lib.AXIsProcessTrusted())
+    except Exception:
+        return True
+
+
+def open_access_settings():
+    if MAC:
+        subprocess.Popen(["open", ACCESS_URL])
+
+
 def read_status():
     try:
         st = json.loads((APP_DIR / "status.json").read_text(encoding="utf-8"))
@@ -1071,7 +1092,7 @@ class UIController:
             "solid": WIN,
             "items": self.items_json(),
             "settings": self.settings,
-            "status": read_status(),
+            "status": dict(read_status(), access=access_ok()),
             "info": {"code": self.cfg.get("code", ""), "name": self.cfg.get("name", ""), "version": VERSION},
         }
 
@@ -1396,6 +1417,29 @@ class UIController:
 
             self.listener = keyboard.Listener(win32_event_filter=win_filter)
         self.listener.start()
+        if MAC and not getattr(self, "_access_watch", False):
+            self._access_watch = True
+            threading.Thread(target=self._watch_access, args=(on_hotkey,), daemon=True).start()
+
+    def _watch_access(self, on_hotkey):
+        """Доступ дали, пока программа работала, — перезапускаем перехват клавиш, без перезапуска ClipSync."""
+        had = access_ok()
+        if not had:
+            log.warning("нет «Универсального доступа» — горячая клавиша не работает")
+        while True:
+            time.sleep(3)
+            now = access_ok()
+            if now and not had:
+                log.info("доступ появился — включаю горячую клавишу")
+                try:
+                    self.listener.stop()
+                except Exception:
+                    pass
+                try:
+                    self.start_hotkey(on_hotkey)
+                except Exception:
+                    log.exception("не удалось перезапустить горячую клавишу")
+            had = now
 
 
 class WebApi:
@@ -1411,7 +1455,11 @@ class WebApi:
         return self._ctl.items_json()
 
     def get_status(self):
-        return read_status()
+        return dict(read_status(), access=access_ok())
+
+    def open_access(self):
+        open_access_settings()
+        return True
 
     def choose(self, item_id, paste=False):
         threading.Thread(target=self._ctl.choose, args=(item_id,), daemon=True).start()
@@ -1646,6 +1694,8 @@ def run_tray(sync, ui, first_run=False):
         pystray.MenuItem(lambda item: f"Открыть историю  ({hotkey_label(sync.settings)})",
                          lambda: send_ui("show"), default=True),
         pystray.MenuItem("Настройки…", lambda: send_ui("settings")),
+        pystray.MenuItem("⚠ Дать доступ к клавиатуре…", lambda: open_access_settings(),
+                         visible=lambda item: not access_ok()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(lambda item: sync.status_text(), lambda: None, enabled=False),
         pystray.MenuItem(lambda item: "Код пары: " + sync.cfg["code"], lambda: None, enabled=False),

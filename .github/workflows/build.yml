@@ -46,9 +46,32 @@ jobs:
         run: |
           CLIPSYNC_SELFTEST_OUT=$PWD/selftest.txt dist/ClipSync.app/Contents/MacOS/ClipSync --selftest || { cat selftest.txt; exit 1; }
           cat selftest.txt
-      - name: Подпись (ad-hoc) и DMG
+      - name: Подпись
+        env:
+          P12: ${{ secrets.MAC_CERT_P12 }}
+          PASS: ${{ secrets.MAC_CERT_PASSWORD }}
         run: |
-          codesign --force --deep --sign - dist/ClipSync.app
+          if [ -n "$P12" ]; then
+            # постоянная подпись: macOS узнаёт ClipSync после обновлений и не сбрасывает разрешения
+            KC="$RUNNER_TEMP/sign.keychain-db"
+            security create-keychain -p tmp "$KC"
+            security set-keychain-settings -lut 3600 "$KC"
+            security unlock-keychain -p tmp "$KC"
+            echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$PASS" -T /usr/bin/codesign
+            security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k tmp "$KC" >/dev/null
+            security find-certificate -c "ClipSync Self-Signed" -p "$KC" > "$RUNNER_TEMP/cert.pem"
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert.pem"
+            codesign --force --deep --sign "ClipSync Self-Signed" --keychain "$KC" dist/ClipSync.app
+          else
+            echo "::warning::Секреты подписи не заданы — подписываю ad-hoc (разрешения сбросятся после обновления)"
+            codesign --force --deep --sign - dist/ClipSync.app
+          fi
+          codesign --verify --deep dist/ClipSync.app
+          codesign -d -r- dist/ClipSync.app
+      - name: DMG
+        run: |
           mkdir dmg
           cp -R dist/ClipSync.app dmg/
           ln -s /Applications dmg/Applications
