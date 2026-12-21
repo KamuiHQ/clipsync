@@ -1063,6 +1063,7 @@ class UIController:
         self.history.max_items = int(self.settings["max_items"])
         self.recording = False
         self.nswin = None
+        self.panel = None
 
     # ---------- данные для страницы
     def items_json(self):
@@ -1116,7 +1117,8 @@ class UIController:
             return False
         # только кладём в буфер и возвращаем фокус туда, где была; вставляет пользователь сам (⌘V / Ctrl+V)
         self.hide()
-        self.restore_prev()
+        if self.panel is None:
+            self.restore_prev()
         return True
 
     def pin(self, item_id):
@@ -1187,6 +1189,13 @@ class UIController:
                 log.exception("не удалось сдвинуть окно")
         self.shown_at = time.time()
         self.visible = True
+        state = json.dumps(self.state(view), ensure_ascii=False)
+        if MAC and self.panel is not None:
+            # плавающая панель: показываем поверх всего, ClipSync не становится активной программой
+            from PyObjCTools import AppHelper
+            self.window.evaluate_js("window.app.open(%s)" % state)
+            AppHelper.callAfter(self._mac_place)
+            return
         if MAC and self.nswin is not None:
             from PyObjCTools import AppHelper
             AppHelper.callAfter(self._mac_place)      # ставим до показа, чтобы окно не «прыгало»
@@ -1196,7 +1205,7 @@ class UIController:
             AppHelper.callAfter(self._mac_place)
         if WIN:
             self._win_place()
-        self.window.evaluate_js("window.app.open(%s)" % json.dumps(self.state(view), ensure_ascii=False))
+        self.window.evaluate_js("window.app.open(%s)" % state)
         self.activate()
 
     def _mac_place(self):
@@ -1221,6 +1230,9 @@ class UIController:
             win.setLevel_(101)                                          # уровень всплывающего меню
             win.orderFrontRegardless()
             win.makeKeyWindow()
+            wv = find_webview(win.contentView())
+            if wv is not None:
+                win.makeFirstResponder_(wv)       # чтобы сразу можно было печатать в поиске
         except Exception:
             log.exception("не удалось поставить окно")
 
@@ -1258,6 +1270,10 @@ class UIController:
         if not self.visible:
             return
         self.visible = False
+        if MAC and self.panel is not None:
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(self.panel.orderOut_, None)
+            return
         if self.window:
             self.window.hide()
 
@@ -1503,6 +1519,85 @@ class WebApi:
         return True
 
 
+_PANEL_CLASS = None
+
+
+def mac_panel_class():
+    """NSPanel, который может принимать клавиатуру, не делая ClipSync активной программой (как у Maccy)."""
+    global _PANEL_CLASS
+    if _PANEL_CLASS is None:
+        import objc
+        from AppKit import NSPanel
+        try:
+            _PANEL_CLASS = objc.lookUpClass("ClipSyncPanel")
+        except objc.nosuchclass_error:
+            class ClipSyncPanel(NSPanel):
+                def canBecomeKeyWindow(self):
+                    return True
+
+                def canBecomeMainWindow(self):
+                    return False
+            _PANEL_CLASS = ClipSyncPanel
+    return _PANEL_CLASS
+
+
+_PANEL_DELEGATE = None
+
+
+def mac_panel_delegate(on_resign):
+    """Клик мимо панели — она теряет фокус — прячем (как Maccy)."""
+    global _PANEL_DELEGATE
+    import objc
+    from Foundation import NSObject
+    try:
+        cls = objc.lookUpClass("ClipSyncPanelDelegate")
+    except objc.nosuchclass_error:
+        class ClipSyncPanelDelegate(NSObject):
+            def windowDidResignKey_(self, note):
+                cb = getattr(self, "_cb", None)
+                if cb:
+                    cb()
+        cls = ClipSyncPanelDelegate
+    d = cls.alloc().init()
+    d._cb = on_resign
+    _PANEL_DELEGATE = d          # держим ссылку, иначе делегата уберёт сборщик мусора
+    return d
+
+
+def make_mac_panel(nswin):
+    """Переносит содержимое окна pywebview в плавающую панель: она показывается поверх всего,
+    в том числе поверх программ во весь экран, и не уводит с их рабочего стола."""
+    from AppKit import NSColor, NSView
+    frame = nswin.frame()
+    content = nswin.contentView()
+    style = 1 << 7   # NSWindowStyleMaskNonactivatingPanel (без рамки)
+    panel = mac_panel_class().alloc().initWithContentRect_styleMask_backing_defer_(
+        nswin.contentRectForFrameRect_(frame), style, 2, False)
+    nswin.setContentView_(NSView.alloc().init())
+    panel.setContentView_(content)
+    panel.setFloatingPanel_(True)
+    panel.setBecomesKeyOnlyIfNeeded_(False)
+    panel.setHidesOnDeactivate_(False)
+    panel.setWorksWhenModal_(True)
+    panel.setLevel_(101)                                          # уровень всплывающего меню
+    panel.setCollectionBehavior_((1 << 0) | (1 << 6) | (1 << 8))   # все рабочие столы + поверх полноэкранных
+    panel.setOpaque_(False)
+    panel.setBackgroundColor_(NSColor.clearColor())
+    panel.setHasShadow_(True)
+    nswin.orderOut_(None)
+    return panel
+
+
+def find_webview(view):
+    if "WKWebView" in str(view.className()):
+        return view
+    for sub in view.subviews() or []:
+        found = find_webview(sub)
+        if found is not None:
+            return found
+    return None
+
+
 def _mac_round_corners(nswin, radius=14):
     from AppKit import NSBezierPath, NSColor, NSImage, NSVisualEffectView
     from Foundation import NSEdgeInsetsMake, NSMakeRect, NSMakeSize
@@ -1581,16 +1676,24 @@ def run_ui():
 
             def tweak():
                 NSApplication.sharedApplication().setActivationPolicy_(1)   # без значка в Dock
+                native = window.native
+                nswin = native if hasattr(native, "contentView") else native.window()
                 try:
-                    native = window.native
-                    nswin = native if hasattr(native, "contentView") else native.window()
+                    ctl.panel = make_mac_panel(nswin)
+                    ctl.nswin = ctl.panel
+                    ctl.panel.setDelegate_(mac_panel_delegate(
+                        lambda: threading.Thread(target=ctl.blurred, daemon=True).start()))
+                    log.info("окно истории — плавающая панель")
+                except Exception:
+                    log.exception("не удалось сделать плавающую панель — обычное окно")
                     ctl.nswin = nswin
                     nswin.setCollectionBehavior_((1 << 0) | (1 << 6) | (1 << 8))
                     nswin.setLevel_(101)
                     nswin.setHidesOnDeactivate_(False)
-                    _mac_round_corners(nswin)
+                try:
+                    _mac_round_corners(ctl.nswin)
                 except Exception:
-                    log.exception("не удалось настроить окно")
+                    log.exception("не удалось скруглить углы")
             AppHelper.callAfter(tweak)
         elif WIN:
             try:
@@ -1747,6 +1850,12 @@ def selftest():
             import Quartz  # noqa: F401
             from PyObjCTools import AppHelper  # noqa: F401
             import webview.platforms.cocoa  # noqa: F401
+            from AppKit import NSWindow
+            w = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(((0, 0), (300, 200)), 0, 2, False)
+            p = make_mac_panel(w)
+            assert p.canBecomeKeyWindow(), "панель не принимает клавиатуру"
+            _mac_round_corners(p)
+            report.append("panel ok")
         if WIN:
             import win32clipboard  # noqa: F401
             import win32com.client  # noqa: F401
