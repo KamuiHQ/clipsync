@@ -23,7 +23,7 @@ UninstallDisplayIcon={app}\ClipSync.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=force
+CloseApplications=no
 
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
@@ -42,3 +42,14 @@ Filename: "taskkill"; Parameters: "/F /IM ClipSync.exe"; Flags: runhidden; RunOn
 
 [UninstallDelete]
 Type: files; Name: "{userstartup}\ClipSync.lnk"
+
+[Code]
+// ClipSync работает как два процесса (значок и окно) — закрываем оба перед установкой
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM ClipSync.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(800);
+  Result := '';
+end;

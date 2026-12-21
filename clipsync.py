@@ -70,7 +70,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.3"
+VERSION = "1.4"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -1256,6 +1256,11 @@ class UIController:
             wv = find_webview(win.contentView())
             if wv is not None:
                 win.makeFirstResponder_(wv)       # чтобы сразу можно было печатать в поиске
+            f = win.frame()
+            log.info("окно: x=%d y=%d w=%d h=%d видно=%s ключевое=%s alpha=%.2f уровень=%s экран=%s webview=%s",
+                     f.origin.x, f.origin.y, f.size.width, f.size.height, bool(win.isVisible()),
+                     bool(win.isKeyWindow()), win.alphaValue(), win.level(),
+                     "да" if win.screen() is not None else "нет", "да" if wv is not None else "нет")
         except Exception:
             log.exception("не удалось поставить окно")
 
@@ -1289,7 +1294,10 @@ class UIController:
                 x, y = pt.x + 2, pt.y + 2
             x = max(wa.left + 6, min(x, wa.right - w - 6))
             y = max(wa.top + 6, min(y, wa.bottom - h - 6))
-            u.SetWindowPos(hwnd, -1, x, y, 0, 0, 0x0001 | 0x0040)   # HWND_TOPMOST, без смены размера, показать
+            ok = u.SetWindowPos(hwnd, -1, x, y, 0, 0, 0x0001 | 0x0040)   # HWND_TOPMOST, без смены размера, показать
+            if not getattr(self, "_placed_logged", False):
+                self._placed_logged = True
+                log.info("окно: курсор=%s,%s → %s,%s размер=%sx%s ok=%s", pt.x, pt.y, x, y, w, h, ok)
         except Exception:
             log.exception("не удалось поставить окно")
 
@@ -1347,11 +1355,35 @@ class UIController:
             log.exception("не удалось активировать окно")
 
     def _win_hwnd(self):
-        try:
-            return int(self.window.native.Handle.ToInt64())
-        except Exception:
-            import ctypes
-            return ctypes.windll.user32.FindWindowW(None, "ClipSync")
+        """Окно истории — видимое окно верхнего уровня именно этого процесса (у значка в трее то же название)."""
+        if getattr(self, "_hwnd", None):
+            return self._hwnd
+        import ctypes
+        import ctypes.wintypes as wt
+        u = ctypes.windll.user32
+        pid = os.getpid()
+        found = []
+
+        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def cb(hwnd, _):
+            owner = wt.DWORD()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid and not u.GetParent(hwnd):
+                buf = ctypes.create_unicode_buffer(64)
+                u.GetWindowTextW(hwnd, buf, 64)
+                if buf.value == "ClipSync":
+                    found.append(hwnd)
+            return True
+        u.EnumWindows(cb, 0)
+        if not found:
+            try:
+                found.append(int(self.window.native.Handle.ToInt64()))
+            except Exception:
+                log.exception("не нашла окно истории")
+                return 0
+        self._hwnd = found[0]
+        log.info("окно истории hwnd=%s (найдено %d)", self._hwnd, len(found))
+        return self._hwnd
 
     def position(self):
         """Координаты левого верхнего угла окна: у курсора или по центру экрана."""

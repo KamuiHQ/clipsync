@@ -46,6 +46,15 @@ jobs:
         run: |
           CLIPSYNC_SELFTEST_OUT=$PWD/selftest.txt dist/ClipSync.app/Contents/MacOS/ClipSync --selftest || { cat selftest.txt; exit 1; }
           cat selftest.txt
+      - name: Проверка окна (снимки экрана)
+        continue-on-error: true
+        run: python build/ui_check.py dist/ClipSync.app/Contents/MacOS/ClipSync ui-check
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-check-mac-${{ matrix.arch }}
+          path: ui-check
+          if-no-files-found: ignore
       - name: Подпись
         env:
           P12: ${{ secrets.MAC_CERT_P12 }}
@@ -104,6 +113,15 @@ jobs:
           $p = Start-Process -FilePath "dist\ClipSync\ClipSync.exe" -ArgumentList "--selftest" -Wait -PassThru
           Get-Content selftest.txt
           if ($p.ExitCode -ne 0) { exit 1 }
+      - name: Проверка окна (снимки экрана)
+        continue-on-error: true
+        run: python build/ui_check.py dist/ClipSync/ClipSync.exe ui-check
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-check-windows
+          path: ui-check
+          if-no-files-found: ignore
       - name: Установщик
         shell: pwsh
         run: |
@@ -127,6 +145,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: out
+          pattern: ClipSync-*
           merge-multiple: true
       - name: Опубликовать
         env:
