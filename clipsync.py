@@ -1232,37 +1232,62 @@ class UIController:
         threading.Thread(target=run, daemon=True).start()
 
     def _mac_place(self):
-        """Mac: ставим окно у курсора (или по центру) прямо в координатах macOS и показываем поверх всего,
+        """Mac: ставим окно у курсора (или по центру) и показываем поверх всего,
         в том числе поверх программ во весь экран."""
         try:
-            from AppKit import NSEvent, NSScreen, NSPointInRect
+            from AppKit import NSEvent, NSMakeRect, NSPointInRect, NSScreen
             win = self.nswin
             loc = NSEvent.mouseLocation()
-            scr = next((sc for sc in NSScreen.screens() if NSPointInRect(loc, sc.frame())), NSScreen.mainScreen())
+            screens = list(NSScreen.screens())
+            scr = next((sc for sc in screens if NSPointInRect(loc, sc.frame())), None) or NSScreen.mainScreen()
             vf = scr.visibleFrame()
-            w, h = win.frame().size.width, win.frame().size.height
+            w, h = 480.0, 560.0
+            left, right = vf.origin.x, vf.origin.x + vf.size.width
+            bottom, top_edge = vf.origin.y, vf.origin.y + vf.size.height
             if self.settings.get("position") == "center":
-                x = vf.origin.x + (vf.size.width - w) / 2
-                top = vf.origin.y + vf.size.height - vf.size.height * 0.18
+                x = left + (vf.size.width - w) / 2
+                top = top_edge - vf.size.height * 0.15
             else:
-                x, top = loc.x + 2, loc.y - 2          # левый верхний угол — у курсора
-            x = max(vf.origin.x + 6, min(x, vf.origin.x + vf.size.width - w - 6))
-            top = max(vf.origin.y + h + 6, min(top, vf.origin.y + vf.size.height - 6))
-            win.setFrameTopLeftPoint_((x, top))
+                x, top = loc.x + 2, loc.y - 2            # левый верхний угол — у курсора
+            x = max(left + 6, min(x, right - w - 6))
+            top = min(top, top_edge - 6)
+            top = max(top, bottom + h + 6)
+            win.setFrame_display_(NSMakeRect(x, top - h, w, h), True)
             win.setCollectionBehavior_((1 << 0) | (1 << 6) | (1 << 8))   # все рабочие столы, поверх полноэкранных
             win.setLevel_(101)                                          # уровень всплывающего меню
+            win.setAlphaValue_(1.0)
             win.orderFrontRegardless()
             win.makeKeyWindow()
             wv = find_webview(win.contentView())
             if wv is not None:
                 win.makeFirstResponder_(wv)       # чтобы сразу можно было печатать в поиске
             f = win.frame()
-            log.info("окно: x=%d y=%d w=%d h=%d видно=%s ключевое=%s alpha=%.2f уровень=%s экран=%s webview=%s",
+            log.info("окно: курсор=%d,%d экран=%dx%d+%d+%d → x=%d y=%d w=%d h=%d видно=%s ключевое=%s webview=%s",
+                     loc.x, loc.y, vf.size.width, vf.size.height, vf.origin.x, vf.origin.y,
                      f.origin.x, f.origin.y, f.size.width, f.size.height, bool(win.isVisible()),
-                     bool(win.isKeyWindow()), win.alphaValue(), win.level(),
-                     "да" if win.screen() is not None else "нет", "да" if wv is not None else "нет")
+                     bool(win.isKeyWindow()), "да" if wv is not None else "нет")
+            if os.environ.get("CLIPSYNC_DEBUG") and wv is not None:
+                self._mac_snapshot(wv)
         except Exception:
             log.exception("не удалось поставить окно")
+
+    def _mac_snapshot(self, wv):
+        """Для проверки в сборке: снимок содержимого окна (без разрешения на запись экрана)."""
+        from AppKit import NSBitmapImageRep
+
+        def done(image, error):
+            try:
+                if image is None:
+                    log.info("снимок окна: пусто (%s)", error)
+                    return
+                rep_ = NSBitmapImageRep.imageRepWithData_(image.TIFFRepresentation())
+                data = rep_.representationUsingType_properties_(4, None)   # PNG
+                n = len(list(APP_DIR.glob("snapshot-*.png")))
+                data.writeToFile_atomically_(str(APP_DIR / f"snapshot-{n}.png"), True)
+                log.info("снимок окна сохранён")
+            except Exception:
+                log.exception("снимок окна не удался")
+        wv.takeSnapshotWithConfiguration_completionHandler_(None, done)
 
     def _win_place(self):
         """Windows: ставим окно в физических пикселях экрана — так не мешает масштаб 125/150%."""
@@ -1592,6 +1617,12 @@ def mac_panel_class():
             _PANEL_CLASS = objc.lookUpClass("ClipSyncPanel")
         except objc.nosuchclass_error:
             class ClipSyncPanel(NSPanel):
+                def initWithContentRect_styleMask_backing_defer_(self, rect, mask, backing, defer):
+                    # NSWindowStyleMaskNonactivatingPanel: панель принимает клавиатуру, не активируя ClipSync
+                    self = objc.super(ClipSyncPanel, self).initWithContentRect_styleMask_backing_defer_(
+                        rect, mask | (1 << 7), backing, defer)
+                    return self
+
                 def canBecomeKeyWindow(self):
                     return True
 
@@ -1601,55 +1632,9 @@ def mac_panel_class():
     return _PANEL_CLASS
 
 
-_PANEL_DELEGATE = None
-
-
-def mac_panel_delegate(on_resign):
-    """Клик мимо панели — она теряет фокус — прячем (как Maccy)."""
-    global _PANEL_DELEGATE
-    import objc
-    from Foundation import NSObject
-    try:
-        cls = objc.lookUpClass("ClipSyncPanelDelegate")
-    except objc.nosuchclass_error:
-        class ClipSyncPanelDelegate(NSObject):
-            def windowDidResignKey_(self, note):
-                cb = getattr(self, "_cb", None)
-                if cb:
-                    cb()
-        cls = ClipSyncPanelDelegate
-    d = cls.alloc().init()
-    d._cb = on_resign
-    _PANEL_DELEGATE = d          # держим ссылку, иначе делегата уберёт сборщик мусора
-    return d
-
-
-def make_mac_panel(nswin):
-    """Переносит содержимое окна pywebview в плавающую панель: она показывается поверх всего,
-    в том числе поверх программ во весь экран, и не уводит с их рабочего стола."""
-    from AppKit import NSColor, NSView
-    frame = nswin.frame()
-    content = nswin.contentView()
-    style = 1 << 7   # NSWindowStyleMaskNonactivatingPanel (без рамки)
-    panel = mac_panel_class().alloc().initWithContentRect_styleMask_backing_defer_(
-        nswin.contentRectForFrameRect_(frame), style, 2, False)
-    nswin.setContentView_(NSView.alloc().init())
-    panel.setContentView_(content)
-    panel.setFloatingPanel_(True)
-    panel.setBecomesKeyOnlyIfNeeded_(False)
-    panel.setHidesOnDeactivate_(False)
-    panel.setWorksWhenModal_(True)
-    panel.setLevel_(101)                                          # уровень всплывающего меню
-    panel.setCollectionBehavior_((1 << 0) | (1 << 6) | (1 << 8))   # все рабочие столы + поверх полноэкранных
-    panel.setOpaque_(False)
-    panel.setBackgroundColor_(NSColor.clearColor())
-    panel.setHasShadow_(True)
-    nswin.orderOut_(None)
-    return panel
-
-
 def find_webview(view):
-    if "WKWebView" in str(view.className()):
+    from WebKit import WKWebView
+    if view.isKindOfClass_(WKWebView):
         return view
     for sub in view.subviews() or []:
         found = find_webview(sub)
@@ -1699,6 +1684,14 @@ def run_ui():
                   hidden=True, resizable=False)
     if MAC:
         kwargs.update(transparent=True, vibrancy=True)
+    use_panel = MAC and ctl.settings.get("over_fullscreen", True)
+    if use_panel:
+        try:
+            import webview.platforms.cocoa as wcocoa
+            wcocoa.BrowserView.WindowHost = mac_panel_class()   # окно сразу создаётся плавающей панелью
+        except Exception:
+            log.exception("не удалось подменить окно на панель")
+            use_panel = False
     window = webview.create_window("ClipSync", html=html, js_api=WebApi(ctl), **kwargs)
     ctl.window = window
 
@@ -1738,20 +1731,19 @@ def run_ui():
                 NSApplication.sharedApplication().setActivationPolicy_(1)   # без значка в Dock
                 native = window.native
                 nswin = native if hasattr(native, "contentView") else native.window()
-                try:
-                    if not ctl.settings.get("over_fullscreen", True):
-                        raise RuntimeError("панель выключена в настройках")
-                    ctl.panel = make_mac_panel(nswin)
-                    ctl.nswin = ctl.panel
-                    ctl.panel.setDelegate_(mac_panel_delegate(
-                        lambda: threading.Thread(target=ctl.blurred, daemon=True).start()))
-                    log.info("окно истории — плавающая панель")
-                except Exception:
-                    log.exception("не удалось сделать плавающую панель — обычное окно")
-                    ctl.nswin = nswin
-                    nswin.setCollectionBehavior_((1 << 0) | (1 << 6) | (1 << 8))
-                    nswin.setLevel_(101)
-                    nswin.setHidesOnDeactivate_(False)
+                ctl.nswin = nswin
+                from AppKit import NSPanel
+                if use_panel and nswin.isKindOfClass_(NSPanel):
+                    ctl.panel = nswin
+                    nswin.setFloatingPanel_(True)
+                    nswin.setBecomesKeyOnlyIfNeeded_(False)
+                    nswin.setWorksWhenModal_(True)
+                    log.info("окно истории — плавающая панель (стиль %s)", nswin.styleMask())
+                else:
+                    log.info("окно истории — обычное окно")
+                nswin.setCollectionBehavior_((1 << 0) | (1 << 6) | (1 << 8))
+                nswin.setLevel_(101)
+                nswin.setHidesOnDeactivate_(False)
                 try:
                     _mac_round_corners(ctl.nswin)
                 except Exception:
@@ -1920,9 +1912,9 @@ def selftest():
             import Quartz  # noqa: F401
             from PyObjCTools import AppHelper  # noqa: F401
             import webview.platforms.cocoa  # noqa: F401
-            from AppKit import NSWindow
-            w = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(((0, 0), (300, 200)), 0, 2, False)
-            p = make_mac_panel(w)
+            p = mac_panel_class().alloc().initWithContentRect_styleMask_backing_defer_(
+                ((0, 0), (300, 200)), 0, 2, False)
+            assert p.styleMask() & (1 << 7), "панель активирует программу"
             assert p.canBecomeKeyWindow(), "панель не принимает клавиатуру"
             _mac_round_corners(p)
             report.append("panel ok")
