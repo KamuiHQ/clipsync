@@ -1,0 +1,1558 @@
+#!/usr/bin/env python3
+"""
+ClipSync — история буфера обмена + синхронизация между Mac и Windows.
+
+Одна программа на каждом компьютере:
+  • хранит историю всего, что копируешь (текст, картинки, файлы);
+  • окно истории по ⇧⌘V (Mac) / Ctrl+Shift+V (Windows) с поиском;
+  • по домашнему Wi-Fi передаёт скопированное на второй компьютер,
+    всё зашифровано общим кодом пары.
+
+Запуск:
+  python clipsync.py --setup [КОД]   первичная настройка + автозапуск
+  python clipsync.py                 обычный запуск (значок в трее)
+  python clipsync.py --uninstall     убрать автозапуск
+"""
+import base64
+import hashlib
+import io
+import json
+import logging
+import logging.handlers
+import os
+import secrets
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import zipfile
+from pathlib import Path
+
+MAC = sys.platform == "darwin"
+WIN = sys.platform.startswith("win")
+FROZEN = getattr(sys, "frozen", False)   # True, когда запущено как готовое приложение ClipSync.app / ClipSync.exe
+
+
+def self_command(*args):
+    """Команда, которой можно запустить эту же программу (из приложения или из скрипта)."""
+    if FROZEN:
+        return [sys.executable, *args]
+    exe = sys.executable
+    if WIN:
+        w = Path(exe).with_name("pythonw.exe")
+        exe = str(w) if w.exists() else exe
+    return [exe, str(Path(__file__).resolve()), *args]
+
+
+def resource(name):
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / name
+
+APP_DIR = Path(os.environ.get("CLIPSYNC_HOME", Path.home() / ".clipsync"))
+CONFIG_PATH = APP_DIR / "config.json"
+DB_PATH = APP_DIR / "history.db"
+IMG_DIR = APP_DIR / "images"
+RECV_DIR = Path.home() / "Downloads" / "ClipSync"
+
+DISCOVERY_PORT = int(os.environ.get("CLIPSYNC_DISCOVERY_PORT", 47820))
+DATA_PORT = int(os.environ.get("CLIPSYNC_DATA_PORT", 47821))
+UI_PORT = int(os.environ.get("CLIPSYNC_UI_PORT", 47822))
+BROADCAST_ADDR = os.environ.get("CLIPSYNC_BROADCAST", "255.255.255.255")
+
+MAX_BYTES = 100 * 1024 * 1024   # больше 100 МБ не передаём
+MAX_HISTORY = 200                # сколько записей хранить (закреплённые не считаются)
+POLL_SECONDS = 0.4
+ANNOUNCE_SECONDS = 3
+PEER_TIMEOUT = 15
+MSG_TTL = 300
+
+VERSION = "1.0"
+
+DEFAULT_SETTINGS = {
+    "autostart": True,
+    "hotkey": ({"code": "KeyV", "mods": ["shift", "cmd"], "mac": 9, "win": 0x56, "label": "⇧⌘V"} if MAC else
+               {"code": "KeyV", "mods": ["ctrl", "shift"], "mac": 9, "win": 0x56, "label": "Ctrl+Shift+V"}),
+    "position": "cursor",
+    "save_text": True, "save_images": True, "save_files": True,
+    "max_items": 200,
+    "sync": True,
+    "sync_text": True, "sync_images": True, "sync_files": True,
+    "theme": "auto",
+    "show_time": True, "show_source": True,
+    "skip_passwords": True,
+}
+# старые варианты горячей клавиши (до своей записи сочетания)
+_OLD_HOTKEYS = {"shift+cmd": ["shift", "cmd"], "alt+cmd": ["alt", "cmd"], "ctrl+cmd": ["ctrl", "cmd"],
+                "ctrl+shift": ["ctrl", "shift"], "ctrl+alt": ["ctrl", "alt"], "alt": ["alt"]}
+
+
+def normalize_hotkey(h):
+    if isinstance(h, str) and h in _OLD_HOTKEYS:
+        return {"code": "KeyV", "mods": _OLD_HOTKEYS[h], "mac": 9, "win": 0x56, "label": h}
+    if isinstance(h, dict) and h.get("code") and isinstance(h.get("mods"), list):
+        return h
+    return dict(DEFAULT_SETTINGS["hotkey"])
+KIND_KEY = {"text": "text", "image": "images", "files": "files"}
+
+log = logging.getLogger("clipsync")
+
+
+# ================================================================ настройки
+
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def generate_code():
+    s = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+    return s[:4] + "-" + s[4:]
+
+
+def normalize_code(code):
+    return code.strip().upper().replace("-", "").replace(" ", "")
+
+
+def make_fernet(code):
+    from cryptography.fernet import Fernet
+    raw = hashlib.pbkdf2_hmac("sha256", normalize_code(code).encode(), b"clipsync-v1", 200_000)
+    return Fernet(base64.urlsafe_b64encode(raw))
+
+
+def load_config():
+    if CONFIG_PATH.exists():
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    return None
+
+
+def save_config(cfg):
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def get_settings(cfg):
+    s = dict(DEFAULT_SETTINGS)
+    s.update((cfg or {}).get("settings") or {})
+    s["hotkey"] = normalize_hotkey(s.get("hotkey"))
+    return s
+
+
+def update_settings(patch):
+    cfg = load_config() or {}
+    st = cfg.setdefault("settings", {})
+    for k, v in patch.items():
+        if k in DEFAULT_SETTINGS:
+            st[k] = v
+    save_config(cfg)
+    return get_settings(cfg)
+
+
+def hotkey_label(settings=None):
+    s = settings or get_settings(load_config())
+    return s["hotkey"].get("label") or ("⇧⌘V" if MAC else "Ctrl+Shift+V")
+
+
+def setup(code_arg):
+    cfg = load_config() or {}
+    code_arg = (code_arg or "").strip()
+    if code_arg:
+        n = normalize_code(code_arg)
+        if len(n) != 8:
+            print("Код должен быть из 8 символов, например ABCD-2345. Запусти установку ещё раз.")
+            sys.exit(1)
+        cfg["code"] = n[:4] + "-" + n[4:]
+    elif not cfg.get("code"):
+        cfg["code"] = generate_code()
+    cfg.setdefault("id", uuid.uuid4().hex)
+    cfg["name"] = socket.gethostname().split(".")[0]
+    save_config(cfg)
+    install_autostart()
+    print()
+    print("=" * 46)
+    print(f"  Код пары: {cfg['code']}")
+    print("  Введи этот же код при установке на втором компьютере.")
+    print("=" * 46)
+    print()
+
+
+def startup_lnk():
+    return (Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu"
+            / "Programs" / "Startup" / "ClipSync.lnk")
+
+
+def mac_plist():
+    return Path.home() / "Library" / "LaunchAgents" / "com.clipsync.agent.plist"
+
+
+def install_autostart():
+    if MAC:
+        plist = _write_plist()
+        subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
+        subprocess.run(["launchctl", "load", str(plist)], capture_output=True)
+    elif WIN:
+        _write_lnk()
+        # если уже запущен — закрываем старую копию и запускаем заново
+        subprocess.run(["taskkill", "/F", "/IM", "pythonw.exe"], capture_output=True)
+        time.sleep(1)
+        subprocess.Popen(self_command(), cwd=str(APP_DIR), creationflags=0x00000008 | 0x00000200)
+
+
+def _write_plist():
+    cmd = "\n".join(f"    <string>{c}</string>" for c in self_command())
+    plist = mac_plist()
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.clipsync.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+{cmd}
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+""", encoding="utf-8")
+    return plist
+
+
+def _write_lnk():
+    import win32com.client  # из pywin32
+    cmd = self_command()
+    shell = win32com.client.Dispatch("WScript.Shell")
+    lnk = shell.CreateShortCut(str(startup_lnk()))
+    lnk.TargetPath = cmd[0]
+    lnk.Arguments = " ".join(f'"{a}"' for a in cmd[1:])
+    lnk.WorkingDirectory = str(Path(cmd[0]).parent)
+    lnk.save()
+
+
+def set_autostart(on):
+    """Включает/выключает запуск при входе, не трогая запущенную программу."""
+    if on:
+        if MAC and not mac_plist().exists():
+            _write_plist()
+        elif WIN and not startup_lnk().exists():
+            _write_lnk()
+    else:
+        if MAC and mac_plist().exists():
+            mac_plist().unlink()
+        elif WIN and startup_lnk().exists():
+            startup_lnk().unlink()
+
+
+def uninstall_autostart():
+    if MAC:
+        plist = mac_plist()
+        subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
+        if plist.exists():
+            plist.unlink()
+    elif WIN:
+        if startup_lnk().exists():
+            startup_lnk().unlink()
+    print("Автозапуск ClipSync убран. Саму папку можно удалить:", APP_DIR)
+
+
+# ================================================================ содержимое и отпечатки
+
+def hash_text(s):
+    s = s.replace("\r\n", "\n")
+    return hashlib.sha256(b"text" + s.encode("utf-8")).hexdigest()
+
+
+def hash_files(paths):
+    return hashlib.sha256(("files\n" + "\n".join(str(p) for p in paths)).encode("utf-8")).hexdigest()
+
+
+def to_png(data):
+    from PIL import Image
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return data
+    im = Image.open(io.BytesIO(data))
+    out = io.BytesIO()
+    im.save(out, "PNG")
+    return out.getvalue()
+
+
+def hash_image(png):
+    # по пикселям, а не по байтам: после круга через буфер Windows байты PNG могут отличаться
+    from PIL import Image
+    im = Image.open(io.BytesIO(png)).convert("RGB")
+    return hashlib.sha256(b"image" + str(im.size).encode() + im.tobytes()).hexdigest()
+
+
+def item_hash(kind, data):
+    if kind == "text":
+        return hash_text(data)
+    if kind == "image":
+        return hash_image(data)
+    return hash_files(data)
+
+
+def pack_files(paths):
+    """Упаковывает файлы/папки в zip. Возвращает (zip_bytes, имена) или None."""
+    total = 0
+    items = []
+    for p in paths:
+        p = Path(p)
+        if p.is_dir():
+            for f in p.rglob("*"):
+                if f.is_file():
+                    items.append((f, str(Path(p.name) / f.relative_to(p)).replace("\\", "/")))
+                    total += f.stat().st_size
+        elif p.is_file():
+            items.append((p, p.name))
+            total += p.stat().st_size
+        if total > MAX_BYTES:
+            return None
+    if not items:
+        return None
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+        for f, arc in items:
+            info = zipfile.ZipInfo(arc, date_time=(2000, 1, 1, 0, 0, 0))
+            with open(f, "rb") as fh:
+                zf.writestr(info, fh.read())
+    return buf.getvalue(), [Path(p).name for p in paths]
+
+
+def unpack_files(zbytes, names):
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    dest = RECV_DIR / stamp
+    i = 1
+    while dest.exists():
+        dest = RECV_DIR / f"{stamp}_{i}"
+        i += 1
+    dest.mkdir(parents=True)
+    root = dest.resolve()
+    with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+        for member in zf.namelist():
+            target = (dest / member).resolve()
+            if root not in target.parents:
+                raise ValueError("подозрительный путь в архиве: " + member)
+        zf.extractall(dest)
+    return [str(dest / n) for n in names if (dest / n).exists()]
+
+
+# ================================================================ история
+
+class History:
+    def __init__(self, path=DB_PATH):
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        IMG_DIR.mkdir(parents=True, exist_ok=True)
+        self.max_items = MAX_HISTORY
+        self.db = sqlite3.connect(str(path), timeout=10, check_same_thread=False)
+        self.lock = threading.Lock()
+        with self.lock:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS items(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hash TEXT UNIQUE, kind TEXT, text TEXT, files TEXT, image TEXT,
+                source TEXT, created REAL, pinned INTEGER DEFAULT 0)""")
+            self.db.commit()
+
+    def add(self, kind, data, h, source=None):
+        text = files = image = None
+        if kind == "text":
+            text = data
+        elif kind == "files":
+            files = json.dumps([str(p) for p in data], ensure_ascii=False)
+            text = "\n".join(Path(p).name for p in data)   # для поиска по имени
+        elif kind == "image":
+            img = IMG_DIR / (h[:32] + ".png")
+            if not img.exists():
+                img.write_bytes(data)
+            image = str(img)
+        with self.lock:
+            self.db.execute(
+                """INSERT INTO items(hash, kind, text, files, image, source, created)
+                   VALUES(?,?,?,?,?,?,?)
+                   ON CONFLICT(hash) DO UPDATE SET created=excluded.created, source=excluded.source""",
+                (h, kind, text, files, image, source, time.time()))
+            self.db.commit()
+        self.prune()
+
+    def items(self):
+        with self.lock:
+            cur = self.db.execute(
+                "SELECT id, kind, text, files, image, source, pinned, created FROM items "
+                "ORDER BY pinned DESC, created DESC")
+            rows = cur.fetchall()
+        out = []
+        for r in rows:
+            out.append({"id": r[0], "kind": r[1], "text": r[2] or "",
+                        "files": json.loads(r[3]) if r[3] else [],
+                        "image": r[4], "source": r[5], "pinned": bool(r[6]), "created": r[7]})
+        return out
+
+    def delete(self, item_id):
+        with self.lock:
+            row = self.db.execute("SELECT image FROM items WHERE id=?", (item_id,)).fetchone()
+            self.db.execute("DELETE FROM items WHERE id=?", (item_id,))
+            self.db.commit()
+        if row and row[0]:
+            Path(row[0]).unlink(missing_ok=True)
+
+    def toggle_pin(self, item_id):
+        with self.lock:
+            self.db.execute("UPDATE items SET pinned = 1 - pinned WHERE id=?", (item_id,))
+            self.db.commit()
+
+    def get(self, item_id):
+        for it in self.items():
+            if it["id"] == item_id:
+                return it
+        return None
+
+    def clear(self):
+        with self.lock:
+            rows = self.db.execute("SELECT image FROM items WHERE pinned=0").fetchall()
+            self.db.execute("DELETE FROM items WHERE pinned=0")
+            self.db.commit()
+        for (img,) in rows:
+            if img:
+                Path(img).unlink(missing_ok=True)
+
+    def prune(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, image FROM items WHERE pinned=0 ORDER BY created DESC LIMIT -1 OFFSET ?",
+                (int(self.max_items),)).fetchall()
+            for item_id, _ in rows:
+                self.db.execute("DELETE FROM items WHERE id=?", (item_id,))
+            self.db.commit()
+        for _, img in rows:
+            if img:
+                Path(img).unlink(missing_ok=True)
+
+
+# ================================================================ буфер обмена: Mac
+
+class MacClipboard:
+    SKIP_TYPES = {"org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
+                  "com.agilebits.onepassword"}
+
+    def __init__(self):
+        from AppKit import NSPasteboard
+        self.pb = NSPasteboard.generalPasteboard()
+
+    def change_id(self):
+        return int(self.pb.changeCount())
+
+    def read(self, skip_secret=True):
+        from AppKit import (NSPasteboardTypePNG, NSPasteboardTypeString,
+                            NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey)
+        from Foundation import NSURL
+        types = set(str(t) for t in (self.pb.types() or []))
+        if skip_secret and types & self.SKIP_TYPES:
+            return None   # пароли из менеджеров паролей не сохраняем
+        urls = self.pb.readObjectsForClasses_options_([NSURL], {NSPasteboardURLReadingFileURLsOnlyKey: True})
+        if urls:
+            paths = [str(u.path()) for u in urls if u.path()]
+            if paths:
+                return "files", paths
+        s = self.pb.stringForType_(NSPasteboardTypeString)
+        if s:
+            return "text", str(s)
+        for t in (NSPasteboardTypePNG, NSPasteboardTypeTIFF):
+            d = self.pb.dataForType_(t)
+            if d:
+                return "image", to_png(bytes(d))
+        return None
+
+    def write(self, kind, data):
+        from AppKit import NSImage, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF
+        from Foundation import NSData, NSURL
+        self.pb.clearContents()
+        if kind == "text":
+            self.pb.setString_forType_(data, NSPasteboardTypeString)
+        elif kind == "image":
+            nsdata = NSData.dataWithBytes_length_(data, len(data))
+            self.pb.setData_forType_(nsdata, NSPasteboardTypePNG)
+            img = NSImage.alloc().initWithData_(nsdata)
+            if img is not None:
+                self.pb.setData_forType_(img.TIFFRepresentation(), NSPasteboardTypeTIFF)
+        elif kind == "files":
+            self.pb.writeObjects_([NSURL.fileURLWithPath_(p) for p in data])
+
+
+# ================================================================ буфер обмена: Windows
+
+class WinClipboard:
+    def __init__(self):
+        import ctypes
+        import win32clipboard
+        import win32con
+        self.cb = win32clipboard
+        self.con = win32con
+        self.user32 = ctypes.windll.user32
+        self.skip_fmt = win32clipboard.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing")
+
+    def change_id(self):
+        return int(self.user32.GetClipboardSequenceNumber())
+
+    def _open(self):
+        for _ in range(20):
+            try:
+                self.cb.OpenClipboard()
+                return True
+            except Exception:
+                time.sleep(0.05)
+        return False
+
+    def read(self, skip_secret=True):
+        if not self._open():
+            return None
+        has_image = False
+        try:
+            if skip_secret and self.cb.IsClipboardFormatAvailable(self.skip_fmt):
+                return None   # менеджеры паролей просят не сохранять
+            if self.cb.IsClipboardFormatAvailable(self.con.CF_HDROP):
+                files = list(self.cb.GetClipboardData(self.con.CF_HDROP))
+                if files:
+                    return "files", files
+            if self.cb.IsClipboardFormatAvailable(self.con.CF_UNICODETEXT):
+                t = self.cb.GetClipboardData(self.con.CF_UNICODETEXT)
+                if t:
+                    return "text", t
+            has_image = (self.cb.IsClipboardFormatAvailable(self.con.CF_DIB)
+                         or self.cb.IsClipboardFormatAvailable(17))  # CF_DIBV5
+        finally:
+            self.cb.CloseClipboard()
+        if has_image:
+            from PIL import Image, ImageGrab
+            im = ImageGrab.grabclipboard()
+            if isinstance(im, Image.Image):
+                out = io.BytesIO()
+                im.save(out, "PNG")
+                return "image", out.getvalue()
+        return None
+
+    def write(self, kind, data):
+        payload = fmt = None
+        if kind == "image":
+            from PIL import Image
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            out = io.BytesIO()
+            im.save(out, "BMP")
+            payload, fmt = out.getvalue()[14:], self.con.CF_DIB
+        elif kind == "files":
+            header = struct.pack("<IiiII", 20, 0, 0, 0, 1)   # DROPFILES, юникод
+            payload = header + ("\0".join(data) + "\0\0").encode("utf-16-le")
+            fmt = self.con.CF_HDROP
+        if not self._open():
+            raise RuntimeError("буфер обмена занят другой программой")
+        try:
+            self.cb.EmptyClipboard()
+            if kind == "text":
+                self.cb.SetClipboardText(data.replace("\r\n", "\n").replace("\n", "\r\n"),
+                                         self.con.CF_UNICODETEXT)
+            else:
+                self.cb.SetClipboardData(fmt, payload)
+        finally:
+            self.cb.CloseClipboard()
+
+
+class FakeClipboard:
+    """Для проверки на Linux."""
+    def __init__(self):
+        self.n = 0
+        self.item = None
+        self.lock = threading.Lock()
+
+    def change_id(self):
+        return self.n
+
+    def read(self, skip_secret=True):
+        return self.item
+
+    def write(self, kind, data):
+        with self.lock:
+            self.item = (kind, data)
+            self.n += 1
+
+
+def make_clipboard():
+    if MAC:
+        return MacClipboard()
+    if WIN:
+        return WinClipboard()
+    return FakeClipboard()
+
+
+# ================================================================ синхронизация
+
+def recv_exact(sock, n):
+    chunks = []
+    while n:
+        c = sock.recv(min(n, 1 << 20))
+        if not c:
+            raise ConnectionError("соединение оборвалось")
+        chunks.append(c)
+        n -= len(c)
+    return b"".join(chunks)
+
+
+class Sync:
+    def __init__(self, cfg, clip, history=None, data_port=DATA_PORT):
+        self.cfg = cfg
+        self.fernet = make_fernet(cfg["code"])
+        self.id = cfg["id"]
+        self.name = cfg.get("name") or socket.gethostname()
+        self.clip = clip
+        self.history = history
+        self.data_port = data_port
+        self.peers = {}
+        self.paused = False
+        self.last_hash = None
+        self.lock = threading.Lock()
+        self.on_status = None
+        self._last_status = None
+        self._cfg_mtime = None
+        self.settings = get_settings(cfg)
+        self._apply_settings()
+
+    # --- настройки (их меняет окно настроек, мы перечитываем файл)
+    def _apply_settings(self):
+        self.paused = not self.settings["sync"]
+        if self.history:
+            self.history.max_items = int(self.settings["max_items"])
+
+    def reload_config(self, force=False):
+        try:
+            m = CONFIG_PATH.stat().st_mtime
+        except OSError:
+            return
+        if not force and m == self._cfg_mtime:
+            return
+        self._cfg_mtime = m
+        cfg = load_config()
+        if not cfg:
+            return
+        if cfg.get("code") and cfg["code"] != self.cfg.get("code"):
+            self.fernet = make_fernet(cfg["code"])
+            self.peers = {}
+            log.info("код пары изменён")
+        self.cfg = cfg
+        self.name = cfg.get("name") or self.name
+        self.settings = get_settings(cfg)
+        self._apply_settings()
+        if self.history:
+            self.history.prune()
+        self._notify()
+
+    def write_status(self):
+        live = self.live_peers()
+        st = {"online": bool(live), "paused": self.paused, "peers": [p["name"] for p in live],
+              "label": ", ".join(p["name"] for p in live), "time": time.time()}
+        try:
+            tmp = APP_DIR / "status.tmp"
+            tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, APP_DIR / "status.json")
+        except OSError:
+            pass
+
+    # --- статус
+    def live_peers(self):
+        now = time.time()
+        return [p for p in self.peers.values() if now - p["seen"] < PEER_TIMEOUT]
+
+    def status_text(self):
+        if self.paused:
+            return "Синхронизация на паузе"
+        live = self.live_peers()
+        if live:
+            return "Подключено: " + ", ".join(p["name"] for p in live)
+        return "Ищу второй компьютер…"
+
+    def _notify(self):
+        self.write_status()
+        st = (self.status_text(), self.paused)
+        if st != self._last_status:
+            self._last_status = st
+            log.info(st[0])
+            if self.on_status:
+                try:
+                    self.on_status()
+                except Exception:
+                    log.exception("ошибка обновления значка")
+
+    # --- запуск
+    def start(self, discovery=True):
+        fns = [self._server, self._monitor]
+        if discovery:
+            fns += [self._announce, self._listen]
+        for fn in fns:
+            threading.Thread(target=self._guard, args=(fn,), daemon=True).start()
+
+    def _guard(self, fn):
+        while True:
+            try:
+                fn()
+            except Exception:
+                log.exception("сбой в %s, перезапуск через 3 с", fn.__name__)
+                time.sleep(3)
+
+    # --- поиск второго компьютера
+    def _announce(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            while True:
+                msg = json.dumps({"id": self.id, "name": self.name, "port": self.data_port}).encode()
+                try:
+                    s.sendto(self.fernet.encrypt(msg), (BROADCAST_ADDR, DISCOVERY_PORT))
+                except OSError as e:
+                    log.debug("объявление не ушло: %s", e)
+                self.reload_config()
+                self._notify()
+                time.sleep(ANNOUNCE_SECONDS)
+        finally:
+            s.close()
+
+    def _listen(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        s.bind(("", DISCOVERY_PORT))
+        try:
+            while True:
+                data, (ip, _) = s.recvfrom(4096)
+                try:
+                    info = json.loads(self.fernet.decrypt(data, ttl=MSG_TTL))
+                except Exception:
+                    continue
+                if info.get("id") == self.id:
+                    continue
+                self.add_peer(info["id"], ip, int(info["port"]), info.get("name", ip))
+        finally:
+            s.close()
+
+    def add_peer(self, pid, ip, port, name):
+        self.peers[pid] = {"ip": ip, "port": port, "name": name, "seen": time.time()}
+        self._notify()
+
+    # --- приём
+    def _server(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("", self.data_port))
+        srv.listen(5)
+        while True:
+            conn, addr = srv.accept()
+            threading.Thread(target=self._handle, args=(conn, addr), daemon=True).start()
+
+    def _handle(self, conn, addr):
+        try:
+            conn.settimeout(120)
+            (size,) = struct.unpack(">Q", recv_exact(conn, 8))
+            if size > MAX_BYTES * 2:
+                return
+            token = recv_exact(conn, size)
+            try:
+                raw = self.fernet.decrypt(token, ttl=MSG_TTL)
+            except Exception:
+                log.warning("отклонены данные от %s: другой код пары", addr[0])
+                return
+            self.apply(raw)
+        except Exception:
+            log.exception("не удалось принять данные от %s", addr[0])
+        finally:
+            conn.close()
+
+    def apply(self, raw):
+        head, body = raw.split(b"\n", 1)
+        header = json.loads(head)
+        kind = header["kind"]
+        if self.paused or kind not in KIND_KEY or not self.settings["sync_" + KIND_KEY[kind]]:
+            return
+        if kind == "text":
+            data = body.decode("utf-8")
+        elif kind == "image":
+            data = body
+        elif kind == "files":
+            data = unpack_files(body, header["names"])
+            if not data:
+                return
+        else:
+            return
+        h = item_hash(kind, data)
+        with self.lock:
+            self.last_hash = h
+            self.clip.write(kind, data)
+        if self.history and self.settings["save_" + KIND_KEY[kind]]:
+            self.history.add(kind, data, h, source=header.get("from"))
+        log.info("получено от %s: %s", header.get("from", "?"), kind)
+
+    # --- отправка
+    def _monitor(self):
+        last_id = self.clip.change_id()
+        while True:
+            time.sleep(POLL_SECONDS)
+            cid = self.clip.change_id()
+            if cid == last_id:
+                continue
+            last_id = cid
+            try:
+                self.on_local_change()
+            except Exception:
+                log.exception("не удалось прочитать буфер")
+
+    def on_local_change(self):
+        item = self.clip.read(skip_secret=self.settings["skip_passwords"])
+        if not item:
+            return
+        kind, data = item
+        h = item_hash(kind, data)
+        with self.lock:
+            if h == self.last_hash:
+                return   # это мы сами только что положили — не гоняем по кругу
+            self.last_hash = h
+        if self.history and self.settings["save_" + KIND_KEY[kind]]:
+            self.history.add(kind, data, h, source=None)
+        if self.paused or not self.settings["sync_" + KIND_KEY[kind]]:
+            return
+        peers = self.live_peers()
+        if not peers:
+            return
+        header = {"kind": kind, "from": self.name}
+        if kind == "text":
+            body = data.encode("utf-8")
+        elif kind == "image":
+            body = data
+        else:
+            packed = pack_files(data)
+            if packed is None:
+                log.info("файлы не отправлены: больше %d МБ", MAX_BYTES // (1024 * 1024))
+                return
+            body, header["names"] = packed
+        if len(body) > MAX_BYTES:
+            log.info("слишком большое содержимое, не отправляю")
+            return
+        token = self.fernet.encrypt(json.dumps(header).encode() + b"\n" + body)
+        for p in peers:
+            threading.Thread(target=self._send, args=(p, token, kind), daemon=True).start()
+
+    def _send(self, peer, token, kind):
+        try:
+            with socket.create_connection((peer["ip"], peer["port"]), timeout=10) as s:
+                s.settimeout(120)
+                s.sendall(struct.pack(">Q", len(token)) + token)
+            log.info("отправлено на %s: %s", peer["name"], kind)
+        except Exception as e:
+            log.warning("не удалось отправить на %s: %s", peer["name"], e)
+
+
+# ================================================================ окно истории и настроек
+
+WIN_W = 480
+WIN_H = 560
+
+
+def read_status():
+    try:
+        st = json.loads((APP_DIR / "status.json").read_text(encoding="utf-8"))
+        if time.time() - st.get("time", 0) < 12:
+            return st
+    except Exception:
+        pass
+    return {"online": False, "paused": False, "peers": [], "label": ""}
+
+
+def thumb_url(path):
+    """Маленькая копия картинки для списка (кешируется на диске)."""
+    import base64 as b64
+    from PIL import Image
+    p = Path(path)
+    t = p.with_name("t_" + p.stem + ".png")
+    if not t.exists():
+        im = Image.open(p)
+        im.thumbnail((400, 92))
+        im.save(t, "PNG")
+    return "data:image/png;base64," + b64.b64encode(t.read_bytes()).decode()
+
+
+class UIController:
+    """Вся логика окна. Само окно (pywebview) подключается через self.window."""
+
+    def __init__(self, clip=None, history=None):
+        self.history = history or History()
+        self.clip = clip or make_clipboard()
+        self.window = None
+        self.visible = False
+        self.shown_at = 0
+        self.prev_app = None
+        self.cfg = load_config() or {}
+        self.settings = get_settings(self.cfg)
+        self.history.max_items = int(self.settings["max_items"])
+        self.recording = False
+
+    # ---------- данные для страницы
+    def items_json(self):
+        out = []
+        for it in self.history.items():
+            d = {"id": it["id"], "kind": it["kind"], "text": it["text"], "source": it["source"],
+                 "pinned": it["pinned"], "created": it["created"]}
+            if it["kind"] == "image":
+                try:
+                    d["thumb"] = thumb_url(it["image"])
+                except Exception:
+                    continue
+            elif it["kind"] == "files":
+                d["names"] = [Path(f).name for f in it["files"]]
+                d["folder"] = any(Path(f).is_dir() for f in it["files"])
+            out.append(d)
+        return out
+
+    def state(self, view="history"):
+        self.cfg = load_config() or {}
+        self.settings = get_settings(self.cfg)
+        return {
+            "view": view,
+            "os": "mac" if MAC else "win",
+            "vibrant": MAC,
+            "solid": WIN,
+            "items": self.items_json(),
+            "settings": self.settings,
+            "status": read_status(),
+            "info": {"code": self.cfg.get("code", ""), "name": self.cfg.get("name", ""), "version": VERSION},
+        }
+
+    # ---------- действия со страницы
+    def choose(self, item_id, paste=False):
+        it = self.history.get(item_id)
+        if not it:
+            return False
+        try:
+            if it["kind"] == "text":
+                self.clip.write("text", it["text"])
+            elif it["kind"] == "image":
+                self.clip.write("image", Path(it["image"]).read_bytes())
+            else:
+                paths = [p for p in it["files"] if Path(p).exists()]
+                if not paths:
+                    return False
+                self.clip.write("files", paths)
+        except Exception:
+            log.exception("не удалось скопировать запись")
+            return False
+        # только кладём в буфер и возвращаем фокус туда, где была; вставляет пользователь сам (⌘V / Ctrl+V)
+        self.hide()
+        self.restore_prev()
+        return True
+
+    def pin(self, item_id):
+        self.history.toggle_pin(item_id)
+        return True
+
+    def delete(self, item_id):
+        self.history.delete(item_id)
+        return True
+
+    def clear_history(self):
+        self.history.clear()
+        return self.items_json()
+
+    def save_settings(self, patch):
+        patch = {k: v for k, v in (patch or {}).items() if k in DEFAULT_SETTINGS}
+        if "hotkey" in patch:
+            patch["hotkey"] = normalize_hotkey(patch["hotkey"])
+        self.settings = update_settings(patch)
+        if "autostart" in patch:
+            try:
+                set_autostart(bool(patch["autostart"]))
+            except Exception:
+                log.exception("не удалось поменять автозапуск")
+        if "max_items" in patch:
+            self.history.max_items = int(self.settings["max_items"])
+            self.history.prune()
+        return self.settings
+
+    def set_code(self, code):
+        n = normalize_code(code or "")
+        if len(n) != 8 or any(c not in CODE_ALPHABET for c in n):
+            return {"ok": False, "error": "Код — 8 букв и цифр, например ABCD-2345"}
+        cfg = load_config() or {}
+        cfg["code"] = n[:4] + "-" + n[4:]
+        save_config(cfg)
+        return {"ok": True, "code": cfg["code"]}
+
+    def set_name(self, name):
+        name = (name or "").strip()[:24]
+        if name:
+            cfg = load_config() or {}
+            cfg["name"] = name
+            save_config(cfg)
+        return True
+
+    def blurred(self):
+        # клик мимо окна — прячем (как Maccy)
+        if self.visible and time.time() - self.shown_at > 0.4:
+            self.hide()
+
+    # ---------- показ / скрытие
+    def toggle(self, view="history"):
+        if self.visible and view == "history":
+            self.hide()
+        else:
+            self.show(view)
+
+    def show(self, view="history"):
+        if not self.window:
+            return
+        self.remember_prev()
+        x, y = self.position()
+        try:
+            self.window.move(x, y)
+        except Exception:
+            log.exception("не удалось сдвинуть окно")
+        self.shown_at = time.time()
+        self.visible = True
+        self.window.show()
+        self.window.evaluate_js("window.app.open(%s)" % json.dumps(self.state(view), ensure_ascii=False))
+        self.activate()
+
+    def hide(self):
+        if not self.visible:
+            return
+        self.visible = False
+        if self.window:
+            self.window.hide()
+
+    # ---------- платформенные мелочи
+    def remember_prev(self):
+        try:
+            if MAC:
+                from AppKit import NSWorkspace
+                app = NSWorkspace.sharedWorkspace().frontmostApplication()
+                if app and app.processIdentifier() != os.getpid():
+                    self.prev_app = app
+            elif WIN:
+                import ctypes
+                self.prev_app = ctypes.windll.user32.GetForegroundWindow()
+        except Exception:
+            pass
+
+    def restore_prev(self):
+        try:
+            if MAC and self.prev_app is not None:
+                self.prev_app.activateWithOptions_(1 << 1)
+            elif WIN and self.prev_app:
+                import ctypes
+                ctypes.windll.user32.SetForegroundWindow(self.prev_app)
+        except Exception:
+            log.exception("не удалось вернуть фокус")
+
+    def activate(self):
+        try:
+            if MAC:
+                from AppKit import NSApplication
+                from PyObjCTools import AppHelper
+                AppHelper.callAfter(lambda: NSApplication.sharedApplication().activateIgnoringOtherApps_(True))
+            elif WIN:
+                import ctypes
+                user32 = ctypes.windll.user32
+                hwnd = self._win_hwnd()
+                if hwnd:
+                    user32.keybd_event(0x12, 0, 0, 0)   # короткий Alt разрешает забрать фокус
+                    user32.keybd_event(0x12, 0, 2, 0)
+                    user32.SetForegroundWindow(hwnd)
+        except Exception:
+            log.exception("не удалось активировать окно")
+
+    def _win_hwnd(self):
+        try:
+            return int(self.window.native.Handle.ToInt64())
+        except Exception:
+            import ctypes
+            return ctypes.windll.user32.FindWindowW(None, "ClipSync")
+
+    def position(self):
+        """Координаты левого верхнего угла окна: у курсора или по центру экрана."""
+        center = self.settings.get("position") == "center"
+        try:
+            if MAC:
+                from AppKit import NSEvent, NSScreen, NSPointInRect
+                loc = NSEvent.mouseLocation()
+                screens = list(NSScreen.screens())
+                main_h = screens[0].frame().size.height
+                scr = next((s for s in screens if NSPointInRect(loc, s.frame())), screens[0])
+                vf = scr.visibleFrame()
+                left, right = vf.origin.x, vf.origin.x + vf.size.width
+                top = main_h - (vf.origin.y + vf.size.height)
+                bottom = main_h - vf.origin.y
+                if center:
+                    x = left + (right - left - WIN_W) / 2
+                    y = top + (bottom - top) * 0.18
+                else:
+                    x, y = loc.x, main_h - loc.y
+            elif WIN:
+                import ctypes
+                import ctypes.wintypes as wt
+                u = ctypes.windll.user32
+                pt = wt.POINT()
+                u.GetCursorPos(ctypes.byref(pt))
+                mon = u.MonitorFromPoint(pt, 2)
+
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                u.GetMonitorInfoW(mon, ctypes.byref(mi))
+                try:
+                    scale = u.GetDpiForSystem() / 96.0
+                except Exception:
+                    scale = 1.0
+                left, top = mi.rcWork.left / scale, mi.rcWork.top / scale
+                right, bottom = mi.rcWork.right / scale, mi.rcWork.bottom / scale
+                if center:
+                    x = left + (right - left - WIN_W) / 2
+                    y = top + (bottom - top) * 0.18
+                else:
+                    x, y = pt.x / scale, pt.y / scale
+            else:
+                return 100, 100
+            x = max(left + 8, min(x, right - WIN_W - 8))
+            y = max(top + 8, min(y, bottom - WIN_H - 8))
+            return int(x), int(y)
+        except Exception:
+            log.exception("не удалось вычислить позицию окна")
+            return 200, 120
+
+    # ---------- горячая клавиша
+    def hotkey_matches_mac(self, keycode, flags):
+        import Quartz
+        if self.recording:
+            return False
+        h = self.settings["hotkey"]
+        masks = {"cmd": Quartz.kCGEventFlagMaskCommand, "shift": Quartz.kCGEventFlagMaskShift,
+                 "alt": Quartz.kCGEventFlagMaskAlternate, "ctrl": Quartz.kCGEventFlagMaskControl}
+        pressed = {m for m, mask in masks.items() if flags & mask}
+        return keycode == h.get("mac") and pressed == set(h["mods"])
+
+    def hotkey_matches_win(self, vk, ctrl, shift, alt, win):
+        if self.recording:
+            return False
+        h = self.settings["hotkey"]
+        pressed = {m for m, on in (("ctrl", ctrl), ("shift", shift), ("alt", alt), ("win", win)) if on}
+        return vk == h.get("win") and pressed == set(h["mods"])
+
+    def set_recording(self, on):
+        # пока в настройках записываем новое сочетание — старое не перехватываем
+        self.recording = bool(on)
+        if not on:
+            self.settings = get_settings(load_config())
+        return True
+
+    def start_hotkey(self, on_hotkey):
+        from pynput import keyboard
+        if MAC:
+            import Quartz
+
+            def intercept(event_type, event):
+                if event_type == Quartz.kCGEventKeyDown:
+                    code = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
+                    if self.hotkey_matches_mac(code, Quartz.CGEventGetFlags(event)):
+                        on_hotkey()
+                        return None   # глотаем, чтобы программа под окном его не получила
+                return event
+
+            self.listener = keyboard.Listener(darwin_intercept=intercept)
+        else:
+            import ctypes
+            user32 = ctypes.windll.user32
+
+            def down(vk):
+                return user32.GetAsyncKeyState(vk) & 0x8000
+
+            def win_filter(msg, data):
+                if msg in (0x0100, 0x0104):   # WM_KEYDOWN / WM_SYSKEYDOWN
+                    if self.hotkey_matches_win(data.vkCode, down(0x11), down(0x10), down(0x12),
+                                               down(0x5B) or down(0x5C)):
+                        on_hotkey()
+                        self.listener.suppress_event()
+                return True
+
+            self.listener = keyboard.Listener(win32_event_filter=win_filter)
+        self.listener.start()
+
+
+class WebApi:
+    """Методы, которые вызывает страница через window.pywebview.api."""
+
+    def __init__(self, ctl):
+        self._ctl = ctl
+
+    def get_state(self, view="history"):
+        return self._ctl.state(view)
+
+    def get_items(self):
+        return self._ctl.items_json()
+
+    def get_status(self):
+        return read_status()
+
+    def choose(self, item_id, paste=False):
+        threading.Thread(target=self._ctl.choose, args=(item_id,), daemon=True).start()
+        return True
+
+    def set_recording(self, on):
+        return self._ctl.set_recording(on)
+
+    def pin(self, item_id):
+        return self._ctl.pin(item_id)
+
+    def delete(self, item_id):
+        return self._ctl.delete(item_id)
+
+    def clear_history(self):
+        return self._ctl.clear_history()
+
+    def save_settings(self, patch):
+        return self._ctl.save_settings(patch)
+
+    def set_code(self, code):
+        return self._ctl.set_code(code)
+
+    def set_name(self, name):
+        return self._ctl.set_name(name)
+
+    def open_folder(self):
+        open_folder(RECV_DIR)
+        return True
+
+    def hide(self):
+        self._ctl.hide()
+        return True
+
+    def blurred(self):
+        self._ctl.blurred()
+        return True
+
+
+def _mac_round_corners(nswin, radius=14):
+    from AppKit import NSBezierPath, NSColor, NSImage, NSVisualEffectView
+    from Foundation import NSEdgeInsetsMake, NSMakeRect, NSMakeSize
+
+    size = radius * 2 + 1
+    mask = NSImage.alloc().initWithSize_(NSMakeSize(size, size))
+    mask.lockFocus()
+    NSColor.blackColor().set()
+    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(NSMakeRect(0, 0, size, size), radius, radius).fill()
+    mask.unlockFocus()
+    mask.setCapInsets_(NSEdgeInsetsMake(radius, radius, radius, radius))
+    mask.setResizingMode_(1)   # растягивать середину
+
+    def walk(view):
+        if isinstance(view, NSVisualEffectView):
+            view.setMaskImage_(mask)
+        for sub in view.subviews() or []:
+            walk(sub)
+
+    cv = nswin.contentView()
+    walk(cv)
+    cv.setWantsLayer_(True)
+    cv.layer().setCornerRadius_(radius)
+    cv.layer().setMasksToBounds_(True)
+    nswin.setOpaque_(False)
+    nswin.setBackgroundColor_(NSColor.clearColor())
+    nswin.setHasShadow_(True)
+    nswin.invalidateShadow()
+
+
+def run_ui():
+    setup_logging("ui.log")
+    import webview
+
+    ctl = UIController()
+    html = resource("ui.html").read_text(encoding="utf-8")
+    html = html.replace('data-theme="auto"', 'data-theme="auto" data-os="%s"' % ("mac" if MAC else "win"), 1)
+    kwargs = dict(width=WIN_W, height=WIN_H, frameless=True, easy_drag=False, on_top=True,
+                  hidden=True, resizable=False)
+    if MAC:
+        kwargs.update(transparent=True, vibrancy=True)
+    window = webview.create_window("ClipSync", html=html, js_api=WebApi(ctl), **kwargs)
+    ctl.window = window
+
+    def on_hotkey():
+        threading.Thread(target=ctl.toggle, daemon=True).start()
+
+    def ui_server():
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", UI_PORT))
+        srv.listen(5)
+        while True:
+            conn, _ = srv.accept()
+            try:
+                cmd = conn.recv(64).decode().strip()
+            finally:
+                conn.close()
+            if cmd == "show":
+                ctl.toggle("history")
+            elif cmd == "settings":
+                ctl.show("settings")
+            elif cmd == "quit":
+                window.destroy()
+                return
+
+    def started():
+        threading.Thread(target=ui_server, daemon=True).start()
+        try:
+            ctl.start_hotkey(on_hotkey)
+        except Exception:
+            log.exception("не удалось включить горячую клавишу")
+        if MAC:
+            from AppKit import NSApplication
+            from PyObjCTools import AppHelper
+
+            def tweak():
+                NSApplication.sharedApplication().setActivationPolicy_(1)   # без значка в Dock
+                try:
+                    native = window.native
+                    nswin = native if hasattr(native, "contentView") else native.window()
+                    _mac_round_corners(nswin)
+                except Exception:
+                    log.exception("не удалось скруглить углы")
+            AppHelper.callAfter(tweak)
+        elif WIN:
+            try:
+                import ctypes
+                hwnd = ctl._win_hwnd()
+                pref = ctypes.c_int(2)   # DWMWCP_ROUND — скруглённые углы в Windows 11
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+            except Exception:
+                pass
+
+    try:
+        webview.start(started)
+    except Exception:
+        log.exception("окно истории упало")
+        raise
+
+
+def send_ui(cmd):
+    try:
+        with socket.create_connection(("127.0.0.1", UI_PORT), timeout=1) as s:
+            s.sendall(cmd.encode())
+        return True
+    except OSError:
+        return False
+
+
+# ================================================================ значок в трее
+
+GREEN = (52, 168, 83, 255)
+GREY = (150, 150, 150, 255)
+ORANGE = (240, 150, 40, 255)
+
+
+def make_icon(color):
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([10, 10, 54, 60], radius=8, fill=color)
+    d.rounded_rectangle([22, 4, 42, 18], radius=4, fill=color)
+    d.rounded_rectangle([25, 8, 39, 14], radius=2, fill=(255, 255, 255, 255))
+    for y in (26, 36, 46):
+        d.rectangle([18, y, 46, y + 4], fill=(255, 255, 255, 230))
+    return img
+
+
+def open_folder(path):
+    path.mkdir(parents=True, exist_ok=True)
+    if MAC:
+        subprocess.Popen(["open", str(path)])
+    elif WIN:
+        os.startfile(str(path))
+
+
+class UIProcess:
+    """Окно истории живёт в отдельном процессе; если упадёт — перезапускаем."""
+    def __init__(self):
+        self.proc = None
+        self.stopping = False
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while not self.stopping:
+            self.proc = subprocess.Popen(self_command("--ui"), cwd=str(APP_DIR))
+            self.proc.wait()
+            if not self.stopping:
+                log.warning("окно истории закрылось (код %s), перезапуск", self.proc.returncode)
+                time.sleep(2)
+
+    def stop(self):
+        self.stopping = True
+        send_ui("quit")
+        time.sleep(0.3)
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+
+
+def run_tray(sync, ui, first_run=False):
+    import pystray
+
+    if MAC:
+        from AppKit import NSApplication
+        NSApplication.sharedApplication().setActivationPolicy_(1)
+
+    def color():
+        if sync.paused:
+            return ORANGE
+        return GREEN if sync.live_peers() else GREY
+
+    def toggle_pause(icon, item):
+        update_settings({"sync": not sync.settings["sync"]})
+        sync.reload_config(force=True)
+
+    def quit_app(icon, item):
+        ui.stop()
+        icon.stop()
+        os._exit(0)
+
+    menu = pystray.Menu(
+        pystray.MenuItem(lambda item: f"Открыть историю  ({hotkey_label(sync.settings)})",
+                         lambda: send_ui("show"), default=True),
+        pystray.MenuItem("Настройки…", lambda: send_ui("settings")),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(lambda item: sync.status_text(), lambda: None, enabled=False),
+        pystray.MenuItem(lambda item: "Код пары: " + sync.cfg["code"], lambda: None, enabled=False),
+        pystray.MenuItem("Пауза синхронизации", toggle_pause, checked=lambda item: sync.paused),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Папка с полученными файлами", lambda: open_folder(RECV_DIR)),
+        pystray.MenuItem("Выход", quit_app),
+    )
+    icon = pystray.Icon("ClipSync", make_icon(GREY), "ClipSync", menu)
+
+    def refresh():
+        def do():
+            icon.icon = make_icon(color())
+            icon.title = "ClipSync — " + sync.status_text()
+            icon.update_menu()
+        if MAC:
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(do)
+        else:
+            do()
+
+    sync.on_status = refresh
+
+    def on_ready(ic):
+        ic.visible = True
+        sync.start()
+        ui.start()
+        if first_run:
+            threading.Thread(target=welcome, args=(sync,), daemon=True).start()
+
+    icon.run(setup=on_ready)
+
+
+# ================================================================ точка входа
+
+def selftest():
+    """Проверка собранного приложения: все ли компоненты внутри. Код выхода 0 — всё на месте."""
+    report = []
+    try:
+        import cryptography.fernet  # noqa: F401
+        import PIL.Image  # noqa: F401
+        import pystray  # noqa: F401
+        import webview  # noqa: F401
+        from pynput import keyboard  # noqa: F401
+        assert resource("ui.html").exists(), "нет ui.html"
+        if MAC:
+            import AppKit  # noqa: F401
+            import Quartz  # noqa: F401
+            from PyObjCTools import AppHelper  # noqa: F401
+            import webview.platforms.cocoa  # noqa: F401
+        if WIN:
+            import win32clipboard  # noqa: F401
+            import win32com.client  # noqa: F401
+            import webview.platforms.winforms  # noqa: F401
+        make_fernet("TEST-2345")
+        report.append("ok")
+        code = 0
+    except Exception as e:
+        import traceback
+        report.append("FAIL: %r\n%s" % (e, traceback.format_exc()))
+        code = 1
+    out = os.environ.get("CLIPSYNC_SELFTEST_OUT")
+    if out:
+        Path(out).write_text("\n".join(report), encoding="utf-8")
+    else:
+        print("\n".join(report))
+    return code
+
+
+def welcome(sync):
+    """Первый запуск: включаем автозапуск и показываем настройки с кодом пары."""
+    try:
+        if sync.settings["autostart"]:
+            set_autostart(True)
+    except Exception:
+        log.exception("не удалось включить автозапуск")
+    for _ in range(40):          # ждём, пока окно поднимется
+        time.sleep(0.5)
+        if send_ui("settings"):
+            return
+
+
+def setup_logging(name="clipsync.log"):
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(APP_DIR / name, maxBytes=500_000,
+                                                   backupCount=1, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+    if sys.stdout and hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+        log.addHandler(logging.StreamHandler())
+    log.setLevel(logging.INFO)
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("-psn_")]   # macOS иногда добавляет -psn_…
+    if args[:1] == ["--setup"]:
+        setup(args[1] if len(args) > 1 else "")
+        return
+    if args[:1] == ["--uninstall"]:
+        uninstall_autostart()
+        return
+    if args[:1] == ["--ui"]:
+        run_ui()
+        return
+    if args[:1] == ["--selftest"]:
+        sys.exit(selftest())
+
+    setup_logging()
+    if send_ui("show"):
+        # ClipSync уже запущен — просто показали окно
+        return
+    cfg = load_config()
+    first_run = not cfg
+    if first_run:
+        cfg = {"id": uuid.uuid4().hex, "code": generate_code(), "name": socket.gethostname().split(".")[0]}
+        save_config(cfg)
+    if not (MAC or WIN):
+        print("ClipSync работает на Mac и Windows.")
+        sys.exit(1)
+
+    log.info("ClipSync запущен на %s", cfg["name"])
+    sync = Sync(cfg, make_clipboard(), history=History())
+    run_tray(sync, UIProcess(), first_run=first_run)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+__pycache__/
+dist/
+build/build/
+build/ClipSync/
+build/icon.png
+build/icon.ico
+build/icon.icns
+build/icon.iconset/
+*.dmg
+selftest.txt

@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<title>ClipSync</title>
+<style>
+  :root {
+    --bg: rgba(24, 30, 48, 0.80);
+    --bg-vibrant: rgba(22, 28, 46, 0.55);
+    --bg-solid: #1b2133;
+    --card: rgba(255, 255, 255, 0.055);
+    --line: rgba(255, 255, 255, 0.08);
+    --text: #f2f4f8;
+    --dim: rgba(235, 240, 255, 0.55);
+    --faint: rgba(235, 240, 255, 0.33);
+    --field: rgba(255, 255, 255, 0.07);
+    --hover: rgba(255, 255, 255, 0.06);
+    --accent: #0a84ff;
+    --pill: rgba(255, 255, 255, 0.08);
+    --toggle-off: rgba(255, 255, 255, 0.16);
+    --green: #32d74b;
+    --amber: #ff9f0a;
+    --red: #ff453a;
+    --shadow: 0 24px 60px rgba(0, 0, 0, 0.45), 0 0 0 0.5px rgba(0, 0, 0, 0.6);
+  }
+  :root[data-theme="light"] {
+    --bg: rgba(246, 247, 250, 0.84); --bg-vibrant: rgba(250, 250, 252, 0.55); --bg-solid: #f4f5f8;
+    --card: rgba(255, 255, 255, 0.7); --line: rgba(0, 0, 0, 0.07);
+    --text: #1c1d21; --dim: rgba(28, 29, 33, 0.56); --faint: rgba(28, 29, 33, 0.36);
+    --field: rgba(0, 0, 0, 0.05); --hover: rgba(0, 0, 0, 0.045); --pill: rgba(0, 0, 0, 0.06);
+    --toggle-off: rgba(0, 0, 0, 0.14); --red: #ff3b30;
+    --shadow: 0 24px 60px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.15);
+  }
+  @media (prefers-color-scheme: light) {
+    :root[data-theme="auto"] {
+      --bg: rgba(246, 247, 250, 0.84); --bg-vibrant: rgba(250, 250, 252, 0.55); --bg-solid: #f4f5f8;
+      --card: rgba(255, 255, 255, 0.7); --line: rgba(0, 0, 0, 0.07);
+      --text: #1c1d21; --dim: rgba(28, 29, 33, 0.56); --faint: rgba(28, 29, 33, 0.36);
+      --field: rgba(0, 0, 0, 0.05); --hover: rgba(0, 0, 0, 0.045); --pill: rgba(0, 0, 0, 0.06);
+      --toggle-off: rgba(0, 0, 0, 0.14); --red: #ff3b30;
+      --shadow: 0 24px 60px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.15);
+    }
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: transparent; overflow: hidden; }
+  body {
+    font: 13.5px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    user-select: none; cursor: default;
+  }
+  .panel {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    background: var(--bg);
+    backdrop-filter: blur(30px) saturate(160%);
+    -webkit-backdrop-filter: blur(30px) saturate(160%);
+    border-radius: 14px;
+    border: 0.5px solid var(--line);
+    overflow: hidden;
+  }
+  body.vibrant .panel { background: var(--bg-vibrant); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  body.solid { background: var(--bg-solid); }
+  body.solid .panel { background: var(--bg-solid); border-radius: 0; border: 0; backdrop-filter: none; }
+
+  .view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .view[hidden] { display: none; }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: default; }
+  button:focus, input:focus { outline: none; }
+
+  /* ---------- поиск */
+  .top { padding: 12px 12px 8px; }
+  .search {
+    display: flex; align-items: center; gap: 8px;
+    height: 34px; padding: 0 4px 0 10px;
+    background: var(--field); border-radius: 9px;
+  }
+  .search > svg { flex: none; color: var(--dim); }
+  .search input {
+    flex: 1; min-width: 0; height: 100%;
+    background: none; border: 0; outline: 0;
+    font: inherit; font-size: 14px; color: var(--text);
+  }
+  .search input::placeholder { color: var(--faint); }
+  .status { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--dim); white-space: nowrap; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; }
+  .dot.on { background: var(--green); box-shadow: 0 0 0 3px rgba(50, 215, 75, 0.18); }
+  .dot.paused { background: var(--amber); }
+  .iconbtn {
+    width: 26px; height: 26px; border-radius: 7px; flex: none;
+    display: grid; place-items: center; color: var(--dim);
+  }
+  .iconbtn:hover { background: var(--hover); color: var(--text); }
+
+  /* ---------- фильтры */
+  .tabs { display: flex; gap: 4px; padding: 0 12px 8px; }
+  .tab { padding: 4px 10px; border-radius: 7px; font-size: 12px; color: var(--dim); transition: background .12s, color .12s; }
+  .tab:hover { background: var(--hover); color: var(--text); }
+  .tab.active { background: var(--pill); color: var(--text); }
+
+  /* ---------- список */
+  .list { flex: 1; overflow-y: auto; padding: 0 6px 6px; scrollbar-width: none; }
+  .list::-webkit-scrollbar, .settings::-webkit-scrollbar { display: none; }
+  .section { padding: 10px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--faint); }
+  .row { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 10px; border-radius: 8px; }
+  .row.sel { background: var(--accent); color: #fff; }
+  .row.sel .meta, .row.sel .key { color: rgba(255, 255, 255, 0.78); }
+  .row.sel .src { background: rgba(255, 255, 255, 0.2); color: #fff; }
+  .row.sel .ficon, .row.sel .pin { color: #fff; }
+  .content { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
+  .txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .nl { opacity: .45; margin: 0 2px; }
+  .thumb { height: 46px; max-width: 200px; border-radius: 6px; object-fit: cover; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12); }
+  .ficon { flex: none; color: var(--dim); display: flex; }
+  .pin { flex: none; color: var(--amber); display: flex; }
+  .meta { flex: none; display: flex; align-items: center; gap: 8px; color: var(--faint); font-size: 11.5px; }
+  .src { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px; background: var(--pill); color: var(--dim); font-size: 11px; }
+  .key { min-width: 26px; text-align: right; font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+  body.no-time .ago, body.no-source .src { display: none; }
+  .empty { padding: 60px 20px; text-align: center; color: var(--faint); }
+  .empty b { display: block; color: var(--dim); font-weight: 500; margin-bottom: 4px; font-size: 14px; }
+
+  .foot {
+    display: flex; gap: 14px; justify-content: center;
+    padding: 9px 12px 10px; border-top: 0.5px solid var(--line);
+    font-size: 11.5px; color: var(--faint); white-space: nowrap;
+  }
+  kbd { font: inherit; font-size: 11px; padding: 1px 5px; margin-right: 4px; border-radius: 4px; background: var(--pill); color: var(--dim); }
+
+  /* ---------- настройки */
+  .shead { display: flex; align-items: center; gap: 6px; padding: 12px 12px 6px; }
+  .shead h1 { font-size: 15px; font-weight: 600; }
+  .settings { flex: 1; overflow-y: auto; padding: 4px 14px 16px; scrollbar-width: none; }
+  .group-title { padding: 14px 4px 6px; font-size: 11.5px; font-weight: 600; color: var(--faint); }
+  .card { background: var(--card); border-radius: 10px; border: 0.5px solid var(--line); }
+  .opt { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 8px 12px; }
+  .opt + .opt { border-top: 0.5px solid var(--line); }
+  .opt .label { flex: 1; min-width: 0; }
+  .opt .hint { display: block; font-size: 11.5px; color: var(--faint); margin-top: 1px; }
+  .opt .value { color: var(--dim); font-variant-numeric: tabular-nums; }
+
+  .switch { position: relative; width: 34px; height: 20px; flex: none; }
+  .switch input { display: none; }
+  .switch span { position: absolute; inset: 0; border-radius: 10px; background: var(--toggle-off); transition: background .15s; }
+  .switch span::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .3); transition: transform .15s;
+  }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::after { transform: translateX(14px); }
+
+  .seg { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--field); flex: none; }
+  .seg button { padding: 3px 10px; border-radius: 6px; font-size: 12px; color: var(--dim); }
+  .seg button.on { background: var(--accent); color: #fff; }
+
+  .btn { padding: 4px 11px; border-radius: 7px; background: var(--pill); font-size: 12.5px; flex: none; }
+  .btn:hover { background: var(--hover); }
+  .btn.danger { color: var(--red); }
+  .btn.primary { background: var(--accent); color: #fff; }
+  .btn.hk { min-width: 96px; font-weight: 600; letter-spacing: .03em; }
+  .btn.hk.rec { background: var(--accent); color: #fff; font-weight: 500; letter-spacing: 0; animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .7; } }
+  .field {
+    width: 180px; height: 26px; padding: 0 8px; border-radius: 7px; border: 0; outline: 0;
+    background: var(--field); color: var(--text); font: inherit; font-size: 12.5px; text-align: right;
+  }
+  .field:focus { box-shadow: 0 0 0 2px var(--accent); }
+  .code { font: 600 13px/1 ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing: .06em; }
+  .chips { display: flex; gap: 6px; flex: none; }
+  .chip { padding: 3px 9px; border-radius: 7px; font-size: 12px; background: var(--field); color: var(--dim); }
+  .chip.on { background: var(--accent); color: #fff; }
+  .version { text-align: center; padding: 16px 0 2px; font-size: 11px; color: var(--faint); }
+
+  .toast {
+    position: absolute; left: 50%; bottom: 46px; transform: translate(-50%, 8px);
+    padding: 6px 12px; border-radius: 8px; background: rgba(0, 0, 0, 0.75); color: #fff; font-size: 12px;
+    opacity: 0; transition: opacity .15s, transform .15s; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+</style>
+</head>
+<body>
+<div class="panel">
+
+  <!-- ================= история ================= -->
+  <section class="view" id="historyView">
+    <div class="top">
+      <div class="search">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="q" placeholder="Поиск" autocomplete="off" spellcheck="false">
+        <div class="status" title="Второй компьютер"><span class="dot" id="dot"></span><span id="statusText"></span></div>
+        <button class="iconbtn" id="gear" title="Настройки">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="tabs" id="tabs">
+      <div class="tab active" data-f="all">Все</div>
+      <div class="tab" data-f="text">Текст</div>
+      <div class="tab" data-f="image">Картинки</div>
+      <div class="tab" data-f="files">Файлы</div>
+    </div>
+    <div class="list" id="list"></div>
+    <div class="foot" id="foot"></div>
+  </section>
+
+  <!-- ================= настройки ================= -->
+  <section class="view" id="settingsView" hidden>
+    <div class="shead">
+      <button class="iconbtn" id="back" title="Назад">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+      <h1>Настройки</h1>
+    </div>
+    <div class="settings" id="settings"></div>
+  </section>
+
+  <div class="toast" id="toast"></div>
+</div>
+
+<script>
+let OS = document.documentElement.dataset.os || (/Mac/.test(navigator.platform) ? "mac" : "win");
+let MOD = OS === "mac" ? "⌘" : "Ctrl+";
+let ALT = OS === "mac" ? "⌥" : "Alt+";
+
+// клавиша -> [код клавиши на Mac, код клавиши на Windows, подпись]
+const KEYS = (() => {
+  const t = {};
+  const macLetters = {A:0,S:1,D:2,F:3,H:4,G:5,Z:6,X:7,C:8,V:9,B:11,Q:12,W:13,E:14,R:15,Y:16,T:17,O:31,U:32,I:34,P:35,L:37,J:38,K:40,N:45,M:46};
+  for (const [L, m] of Object.entries(macLetters)) t["Key" + L] = [m, L.charCodeAt(0), L];
+  const macDigits = {1:18,2:19,3:20,4:21,5:23,6:22,7:26,8:28,9:25,0:29};
+  for (const [D, m] of Object.entries(macDigits)) t["Digit" + D] = [m, 48 + +D, D];
+  const macF = [122,120,99,118,96,97,98,100,101,109,103,111];
+  macF.forEach((m, i) => t["F" + (i + 1)] = [m, 0x70 + i, "F" + (i + 1)]);
+  Object.assign(t, {
+    Space: [49, 0x20, "Пробел"], Comma: [43, 0xBC, ","], Period: [47, 0xBE, "."], Slash: [44, 0xBF, "/"],
+    Semicolon: [41, 0xBA, ";"], Quote: [39, 0xDE, "'"], BracketLeft: [33, 0xDB, "["], BracketRight: [30, 0xDD, "]"],
+    Backslash: [42, 0xDC, "\\"], Minus: [27, 0xBD, "-"], Equal: [24, 0xBB, "="], Backquote: [50, 0xC0, "`"],
+  });
+  return t;
+})();
+const RESERVED = ["KeyC", "KeyV", "KeyX", "KeyA", "KeyZ", "KeyQ", "KeyW", "KeyS", "KeyT", "KeyN", "KeyF", "KeyP", "KeyO", "Tab"];
+let recording = false;
+
+function hotkeyLabel(h) {
+  if (!h || !h.code) return "—";
+  const key = (KEYS[h.code] || [0, 0, h.code])[2];
+  if (OS === "mac") {
+    const sym = { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘" };
+    return ["ctrl", "alt", "shift", "cmd"].filter(m => h.mods.includes(m)).map(m => sym[m]).join("") + key;
+  }
+  const name = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", win: "Win" };
+  return [...["ctrl", "alt", "shift", "win"].filter(m => h.mods.includes(m)).map(m => name[m]), key].join("+");
+}
+function recordHotkey(e) {
+  e.preventDefault(); e.stopPropagation();
+  if (["Meta", "Control", "Alt", "Shift", "CapsLock", "Fn"].includes(e.key)) return;
+  const btn = $("hotkeyBtn");
+  if (e.key === "Escape") { stopRecording(); return; }
+  const mods = [];
+  if (e.ctrlKey) mods.push("ctrl");
+  if (e.altKey) mods.push("alt");
+  if (e.shiftKey) mods.push("shift");
+  if (e.metaKey) mods.push(OS === "mac" ? "cmd" : "win");
+  const k = KEYS[e.code];
+  if (!k) { toast("Эту клавишу назначить нельзя"); return; }
+  const isF = /^F\d+$/.test(e.code);
+  if (!mods.length && !isF) { toast(OS === "mac" ? "Добавь ⌘, ⌥, ⌃ или ⇧" : "Добавь Ctrl, Alt или Shift"); return; }
+  const main = OS === "mac" ? "cmd" : "ctrl";
+  if (mods.length === 1 && mods[0] === main && RESERVED.includes(e.code)) { toast("Это сочетание занято системой"); return; }
+  const h = { code: e.code, mods, mac: k[0], win: k[1] };
+  h.label = hotkeyLabel(h);
+  stopRecording();
+  save({ hotkey: h });
+  btn.textContent = h.label;
+  toast("Теперь история открывается по " + h.label);
+}
+function startRecording() {
+  recording = true;
+  const btn = $("hotkeyBtn");
+  btn.classList.add("rec"); btn.textContent = "Нажми сочетание…";
+  if (api()) api().set_recording(true);
+  document.addEventListener("keydown", recordHotkey, true);
+}
+function stopRecording() {
+  recording = false;
+  document.removeEventListener("keydown", recordHotkey, true);
+  const btn = $("hotkeyBtn");
+  if (btn) { btn.classList.remove("rec"); btn.textContent = hotkeyLabel(S.hotkey); }
+  if (api()) api().set_recording(false);
+}
+
+const ICON = {
+  file: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
+  folder: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  link: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>',
+  pin: '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M15 3l6 6-3 1-4 4 1 5-2 2-4-4-5 5-1-1 5-5-4-4 2-2 5 1 4-4z"/></svg>',
+  pc: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/></svg>',
+};
+
+let items = [], shown = [], sel = 0, filter = "all";
+let S = {}, status = { online: false, paused: false, label: "", peers: [] }, info = {};
+const $ = id => document.getElementById(id);
+const q = $("q"), list = $("list");
+const api = () => (window.pywebview && window.pywebview.api) || null;
+
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function ago(t) {
+  const s = Math.max(0, Date.now() / 1000 - t);
+  if (s < 60) return "сейчас";
+  if (s < 3600) return Math.floor(s / 60) + " мин";
+  if (s < 86400) return Math.floor(s / 3600) + " ч";
+  return Math.floor(s / 86400) + " дн";
+}
+function textHtml(t) {
+  const one = t.trim().replace(/\r\n/g, "\n").replace(/\s*\n\s*/g, "\u0000");
+  return esc(one.slice(0, 300)).replace(/\u0000/g, '<span class="nl">↵</span>');
+}
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 1200);
+}
+
+// ================= история
+function render(keepSel) {
+  const query = q.value.trim().toLowerCase();
+  shown = items.filter(it =>
+    (filter === "all" || it.kind === filter) &&
+    (!query || (it.text || "").toLowerCase().includes(query)));
+  if (!keepSel) sel = 0;
+  sel = Math.max(0, Math.min(sel, shown.length - 1));
+  if (!shown.length) {
+    list.innerHTML = query || filter !== "all"
+      ? '<div class="empty"><b>Ничего не найдено</b>Попробуй другое слово</div>'
+      : '<div class="empty"><b>Пока пусто</b>Скопируй что-нибудь — оно появится здесь</div>';
+    return;
+  }
+  let html = "", lastPinned = null;
+  shown.forEach((it, i) => {
+    if (it.pinned !== lastPinned && (it.pinned || lastPinned === true)) {
+      html += `<div class="section">${it.pinned ? "Закреплённые" : "Недавние"}</div>`;
+    }
+    lastPinned = it.pinned;
+    let body;
+    if (it.kind === "image") {
+      body = `<img class="thumb" src="${it.thumb}">`;
+    } else if (it.kind === "files") {
+      const names = it.names;
+      const label = names.length === 1 ? names[0] : `${names.length} файла — ${names.join(", ")}`;
+      body = `<span class="ficon">${it.folder ? ICON.folder : ICON.file}</span><span class="txt">${esc(label)}</span>`;
+    } else if (/^https?:\/\/\S+$/.test(it.text.trim())) {
+      body = `<span class="ficon">${ICON.link}</span><span class="txt">${esc(it.text.trim().replace(/^https?:\/\/(www\.)?/, ""))}</span>`;
+    } else {
+      body = `<span class="txt">${textHtml(it.text)}</span>`;
+    }
+    const src = it.source ? `<span class="src">${ICON.pc}${esc(it.source)}</span>` : "";
+    const key = `<span class="key">${i < 9 ? MOD + (i + 1) : ""}</span>`;
+    html += `<div class="row${i === sel ? " sel" : ""}" data-i="${i}">
+      <div class="content">${it.pinned ? `<span class="pin">${ICON.pin}</span>` : ""}${body}</div>
+      <div class="meta">${src}<span class="ago">${ago(it.created)}</span>${key}</div></div>`;
+  });
+  list.innerHTML = html;
+  scrollToSel();
+}
+function setSel(i) {
+  if (!shown.length) return;
+  sel = Math.max(0, Math.min(shown.length - 1, i));
+  list.querySelectorAll(".row").forEach(r => r.classList.toggle("sel", +r.dataset.i === sel));
+  scrollToSel();
+}
+function scrollToSel() {
+  const r = list.querySelector(`.row[data-i="${sel}"]`);
+  if (r) r.scrollIntoView({ block: "nearest" });
+}
+function choose(i) {
+  const it = shown[i]; if (!it) return;
+  if (api()) api().choose(it.id); else toast("Скопировано");
+}
+function pin() { const it = shown[sel]; if (it && api()) api().pin(it.id).then(reload); }
+function del() { const it = shown[sel]; if (it && api()) api().delete(it.id).then(reload); }
+function hide() { if (api()) api().hide(); }
+function reload() { if (api()) api().get_items().then(r => { items = r; render(true); }); }
+
+function setStatus(st) {
+  status = st;
+  $("dot").className = "dot" + (st.paused ? " paused" : st.online ? " on" : "");
+  $("statusText").textContent = st.paused ? "Пауза" : st.online ? st.label : "Нет связи";
+  if (!$("settingsView").hidden) { const el = $("syncState"); if (el) el.innerHTML = syncStateHtml(); }
+}
+function applyLook() {
+  document.documentElement.dataset.theme = S.theme || "auto";
+  document.body.classList.toggle("no-time", S.show_time === false);
+  document.body.classList.toggle("no-source", S.show_source === false);
+  $("foot").innerHTML =
+    `<span><kbd>↵</kbd>В буфер</span>` +
+    `<span><kbd>${MOD}P</kbd>Закрепить</span><span><kbd>${MOD}⌫</kbd>Удалить</span><span><kbd>esc</kbd>Закрыть</span>`;
+}
+
+// ================= настройки
+function sw(key, label, hint) {
+  return `<div class="opt"><div class="label">${label}${hint ? `<span class="hint">${hint}</span>` : ""}</div>
+    <label class="switch"><input type="checkbox" data-k="${key}" ${S[key] ? "checked" : ""}><span></span></label></div>`;
+}
+function seg(key, label, options, hint) {
+  if (!options.some(([v]) => String(S[key]) === String(v))) S[key] = options[0][0];
+  return `<div class="opt"><div class="label">${label}${hint ? `<span class="hint">${hint}</span>` : ""}</div><div class="seg" data-k="${key}">` +
+    options.map(([v, t]) => `<button data-v="${v}" class="${String(S[key]) === String(v) ? "on" : ""}">${t}</button>`).join("") + `</div></div>`;
+}
+function syncStateHtml() {
+  if (!S.sync) return '<span class="dot paused"></span> Выключена';
+  return status.online
+    ? `<span class="dot on"></span> Подключено: ${esc((status.peers || []).join(", ") || status.label)}`
+    : '<span class="dot"></span> Ищу второй компьютер…';
+}
+function renderSettings() {
+  $("settings").innerHTML = `
+    <div class="group-title">Основные</div>
+    <div class="card">
+      ${sw("autostart", "Запускать при входе в систему")}
+      <div class="opt"><div class="label">Открыть историю<span class="hint">Нажми и введи своё сочетание</span></div>
+        <button class="btn hk" id="hotkeyBtn">${esc(hotkeyLabel(S.hotkey))}</button></div>
+      ${seg("position", "Где показывать окно", [["cursor", "У курсора"], ["center", "По центру"]])}
+    </div>
+
+    <div class="group-title">История</div>
+    <div class="card">
+      <div class="opt"><div class="label">Сохранять</div><div class="chips">
+        <button class="chip ${S.save_text ? "on" : ""}" data-chip="save_text">Текст</button>
+        <button class="chip ${S.save_images ? "on" : ""}" data-chip="save_images">Картинки</button>
+        <button class="chip ${S.save_files ? "on" : ""}" data-chip="save_files">Файлы</button></div></div>
+      ${seg("max_items", "Хранить записей", [[50, "50"], [100, "100"], [200, "200"], [500, "500"]], "Закреплённые не считаются")}
+      <div class="opt"><div class="label">Очистить историю<span class="hint">Закреплённые останутся</span></div>
+        <button class="btn danger" id="clearBtn">Очистить</button></div>
+    </div>
+
+    <div class="group-title">Синхронизация</div>
+    <div class="card">
+      ${sw("sync", "Синхронизация с другим компьютером", "Работает, когда оба компа в одном Wi-Fi")}
+      <div class="opt"><div class="label">Состояние</div><div class="status" id="syncState">${syncStateHtml()}</div></div>
+      <div class="opt"><div class="label">Передавать</div><div class="chips">
+        <button class="chip ${S.sync_text ? "on" : ""}" data-chip="sync_text">Текст</button>
+        <button class="chip ${S.sync_images ? "on" : ""}" data-chip="sync_images">Картинки</button>
+        <button class="chip ${S.sync_files ? "on" : ""}" data-chip="sync_files">Файлы</button></div></div>
+      <div class="opt" id="codeRow"><div class="label">Код пары<span class="hint">Одинаковый на обоих компах</span></div>
+        <span class="code">${esc(info.code || "")}</span><button class="btn" id="codeBtn">Изменить</button></div>
+      <div class="opt"><div class="label">Имя этого компьютера</div>
+        <input class="field" id="nameField" value="${esc(info.name || "")}" maxlength="24" spellcheck="false"></div>
+      <div class="opt"><div class="label">Полученные файлы<span class="hint">Загрузки → ClipSync</span></div>
+        <button class="btn" id="folderBtn">Открыть папку</button></div>
+    </div>
+
+    <div class="group-title">Внешний вид</div>
+    <div class="card">
+      ${seg("theme", "Тема", [["auto", "Авто"], ["dark", "Тёмная"], ["light", "Светлая"]])}
+      ${sw("show_time", "Показывать, когда скопировано")}
+      ${sw("show_source", "Показывать, с какого компьютера")}
+    </div>
+
+    <div class="group-title">Конфиденциальность</div>
+    <div class="card">
+      ${sw("skip_passwords", "Не сохранять пароли", "Из менеджеров паролей (1Password, Bitwarden, Связка ключей)")}
+    </div>
+    <div class="version">ClipSync ${esc(info.version || "")}</div>`;
+}
+function save(patch) {
+  Object.assign(S, patch);
+  applyLook();
+  if (api()) api().save_settings(patch);
+}
+function openSettings() {
+  $("historyView").hidden = true; $("settingsView").hidden = false;
+  renderSettings();
+}
+function closeSettings() {
+  if (recording) stopRecording();
+  $("settingsView").hidden = true; $("historyView").hidden = false;
+  render(true); q.focus();
+}
+
+$("settings").addEventListener("change", e => {
+  const k = e.target.dataset.k; if (k) { save({ [k]: e.target.checked }); if (k === "sync") $("syncState").innerHTML = syncStateHtml(); }
+});
+$("settings").addEventListener("click", e => {
+  const b = e.target.closest(".seg button");
+  if (b) {
+    const k = b.parentElement.dataset.k, raw = b.dataset.v;
+    save({ [k]: /^\d+$/.test(raw) ? +raw : raw });
+    b.parentElement.querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
+    return;
+  }
+  const c = e.target.closest("[data-chip]");
+  if (c) { const k = c.dataset.chip; save({ [k]: !S[k] }); c.classList.toggle("on", S[k]); return; }
+  if (e.target.id === "clearBtn") {
+    if (e.target.dataset.sure) { api() && api().clear_history().then(r => { items = r; toast("История очищена"); }); e.target.textContent = "Очистить"; delete e.target.dataset.sure; }
+    else { e.target.dataset.sure = 1; e.target.textContent = "Точно очистить?"; }
+    return;
+  }
+  if (e.target.id === "hotkeyBtn") { recording ? stopRecording() : startRecording(); return; }
+  if (e.target.id === "folderBtn") { api() && api().open_folder(); return; }
+  if (e.target.id === "codeBtn") {
+    const row = $("codeRow");
+    row.innerHTML = `<div class="label">Новый код пары<span class="hint">Введи код со второго компьютера</span></div>
+      <input class="field code" style="width:120px" id="codeField" placeholder="ABCD-2345" maxlength="9" spellcheck="false">
+      <button class="btn primary" id="codeSave">Готово</button>`;
+    $("codeField").focus();
+    return;
+  }
+  if (e.target.id === "codeSave") {
+    const v = $("codeField").value;
+    if (!api()) return;
+    api().set_code(v).then(r => {
+      if (r.ok) { info.code = r.code; toast("Код пары сохранён"); renderSettings(); }
+      else toast(r.error);
+    });
+  }
+});
+$("settings").addEventListener("keydown", e => {
+  if (e.target.id === "codeField" && e.key === "Enter") { $("codeSave").click(); e.stopPropagation(); }
+});
+$("settings").addEventListener("focusout", e => {
+  if (e.target.id === "nameField" && api()) {
+    const v = e.target.value.trim();
+    if (v && v !== info.name) api().set_name(v).then(() => { info.name = v; toast("Имя сохранено"); });
+  }
+});
+
+// ================= связь с программой
+window.app = {
+  open(data) {
+    OS = data.os || OS;
+    MOD = OS === "mac" ? "⌘" : "Ctrl+"; ALT = OS === "mac" ? "⌥" : "Alt+";
+    document.body.classList.toggle("vibrant", !!data.vibrant);
+    document.body.classList.toggle("solid", !!data.solid);
+    items = data.items; S = data.settings; info = data.info;
+    applyLook(); setStatus(data.status);
+    q.value = ""; filter = "all";
+    document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.f === "all"));
+    if (data.view === "settings") openSettings(); else closeSettings();
+    render();
+    if (data.view !== "settings") q.focus();
+  },
+  setStatus,
+};
+
+// ================= события
+q.addEventListener("input", () => render());
+$("gear").addEventListener("click", openSettings);
+$("back").addEventListener("click", closeSettings);
+$("tabs").addEventListener("click", e => {
+  const t = e.target.closest(".tab"); if (!t) return;
+  filter = t.dataset.f;
+  document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x === t));
+  render(); q.focus();
+});
+list.addEventListener("mousemove", e => {
+  const r = e.target.closest(".row"); if (r && +r.dataset.i !== sel) setSel(+r.dataset.i);
+});
+list.addEventListener("click", e => {
+  const r = e.target.closest(".row"); if (r) choose(+r.dataset.i);
+});
+document.addEventListener("keydown", e => {
+  if (recording) return;
+  if (e.key === "Escape") {
+    if (!$("settingsView").hidden) closeSettings(); else hide();
+    return;
+  }
+  if (!$("settingsView").hidden) return;
+  const mod = OS === "mac" ? e.metaKey : e.ctrlKey;
+  if (e.key === "ArrowDown") { setSel(sel + 1); e.preventDefault(); }
+  else if (e.key === "ArrowUp") { setSel(sel - 1); e.preventDefault(); }
+  else if (e.key === "Enter") { choose(sel); e.preventDefault(); }
+  else if (mod && /^Digit[1-9]$/.test(e.code)) { choose(+e.code.slice(5) - 1); e.preventDefault(); }
+  else if (mod && e.code === "KeyP") { pin(); e.preventDefault(); }
+  else if (mod && e.code === "Comma") { openSettings(); e.preventDefault(); }
+  else if (mod && (e.key === "Backspace" || e.key === "Delete")) { del(); e.preventDefault(); }
+  else if (e.key === "Tab") {
+    const tabs = [...document.querySelectorAll(".tab")];
+    const i = tabs.findIndex(t => t.dataset.f === filter);
+    tabs[(i + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length].click();
+    e.preventDefault();
+  }
+});
+window.addEventListener("blur", () => { if (api()) api().blurred(); });
+setInterval(() => { if (api() && !document.hidden) api().get_status().then(setStatus); }, 2000);
+window.addEventListener("pywebviewready", () => { api().get_state("history").then(d => window.app.open(d)); });
+</script>
+</body>
+</html>
