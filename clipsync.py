@@ -1308,8 +1308,9 @@ class UIController:
             mi = MONITORINFO()
             mi.cbSize = ctypes.sizeof(MONITORINFO)
             u.GetMonitorInfoW(u.MonitorFromPoint(pt, 2), ctypes.byref(mi))
+            u.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
             rc = wt.RECT()
-            u.GetWindowRect(hwnd, ctypes.byref(rc))
+            u.GetWindowRect(wt.HWND(hwnd), ctypes.byref(rc))
             w, h = rc.right - rc.left, rc.bottom - rc.top
             wa = mi.rcWork
             if self.settings.get("position") == "center":
@@ -1319,10 +1320,16 @@ class UIController:
                 x, y = pt.x + 2, pt.y + 2
             x = max(wa.left + 6, min(x, wa.right - w - 6))
             y = max(wa.top + 6, min(y, wa.bottom - h - 6))
-            ok = u.SetWindowPos(hwnd, -1, x, y, 0, 0, 0x0001 | 0x0040)   # HWND_TOPMOST, без смены размера, показать
+            # типы аргументов обязательны: на 64-битной Windows иначе HWND_TOPMOST (-1) передаётся неверно
+            u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+            u.SetWindowPos.restype = wt.BOOL
+            ok = u.SetWindowPos(wt.HWND(hwnd), wt.HWND(-1), int(x), int(y), 0, 0, 0x0001 | 0x0040)
             if not getattr(self, "_placed_logged", False):
                 self._placed_logged = True
-                log.info("окно: курсор=%s,%s → %s,%s размер=%sx%s ok=%s", pt.x, pt.y, x, y, w, h, ok)
+                after = wt.RECT()
+                u.GetWindowRect(wt.HWND(hwnd), ctypes.byref(after))
+                log.info("окно: курсор=%s,%s → %s,%s размер=%sx%s ok=%s стало=%s,%s", pt.x, pt.y, x, y, w, h, ok,
+                         after.left, after.top)
         except Exception:
             log.exception("не удалось поставить окно")
 
@@ -1348,6 +1355,8 @@ class UIController:
                     self.prev_app = app
             elif WIN:
                 import ctypes
+                import ctypes.wintypes as wt
+                ctypes.windll.user32.GetForegroundWindow.restype = wt.HWND
                 self.prev_app = ctypes.windll.user32.GetForegroundWindow()
         except Exception:
             pass
@@ -1358,7 +1367,9 @@ class UIController:
                 self.prev_app.activateWithOptions_(1 << 1)
             elif WIN and self.prev_app:
                 import ctypes
-                ctypes.windll.user32.SetForegroundWindow(self.prev_app)
+                import ctypes.wintypes as wt
+                ctypes.windll.user32.SetForegroundWindow.argtypes = [wt.HWND]
+                ctypes.windll.user32.SetForegroundWindow(wt.HWND(self.prev_app))
         except Exception:
             log.exception("не удалось вернуть фокус")
 
@@ -1373,9 +1384,11 @@ class UIController:
                 user32 = ctypes.windll.user32
                 hwnd = self._win_hwnd()
                 if hwnd:
+                    import ctypes.wintypes as wt
+                    user32.SetForegroundWindow.argtypes = [wt.HWND]
                     user32.keybd_event(0x12, 0, 0, 0)   # короткий Alt разрешает забрать фокус
                     user32.keybd_event(0x12, 0, 2, 0)
-                    user32.SetForegroundWindow(hwnd)
+                    user32.SetForegroundWindow(wt.HWND(hwnd))
         except Exception:
             log.exception("не удалось активировать окно")
 
