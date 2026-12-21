@@ -471,6 +471,7 @@ function renderSettings() {
       ${seg("theme", "Тема", [["auto", "Авто"], ["dark", "Тёмная"], ["light", "Светлая"]])}
       ${sw("show_time", "Показывать, когда скопировано")}
       ${sw("show_source", "Показывать, с какого компьютера")}
+      ${OS === "mac" ? sw("over_fullscreen", "Поверх программ во весь экран", "Выключи, если окно перестанет откликаться. Сработает после перезапуска ClipSync") : ""}
     </div>
 
     <div class="group-title">Конфиденциальность</div>
@@ -560,7 +561,7 @@ window.app = {
     document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.f === "all"));
     if (data.view === "settings") openSettings(); else closeSettings();
     render();
-    if (data.view !== "settings") q.focus();
+    if (data.view !== "settings") { q.focus(); setTimeout(() => q.focus(), 60); }
   },
   setStatus,
 };

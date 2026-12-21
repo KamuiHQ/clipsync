@@ -70,7 +70,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -85,6 +85,7 @@ DEFAULT_SETTINGS = {
     "show_time": True, "show_source": True,
     "skip_passwords": True,
     "screenshots": True,
+    "over_fullscreen": True,
 }
 # старые варианты горячей клавиши (до своей записи сочетания)
 _OLD_HOTKEYS = {"shift+cmd": ["shift", "cmd"], "alt+cmd": ["alt", "cmd"], "ctrl+cmd": ["ctrl", "cmd"],
@@ -1189,12 +1190,13 @@ class UIController:
                 log.exception("не удалось сдвинуть окно")
         self.shown_at = time.time()
         self.visible = True
+        log.info("показ окна: %s", view)
         state = json.dumps(self.state(view), ensure_ascii=False)
         if MAC and self.panel is not None:
-            # плавающая панель: показываем поверх всего, ClipSync не становится активной программой
+            # плавающая панель: сначала показываем (невидимое окно macOS «усыпляет»), потом отдаём данные
             from PyObjCTools import AppHelper
-            self.window.evaluate_js("window.app.open(%s)" % state)
             AppHelper.callAfter(self._mac_place)
+            self._push_state(state, delay=0.05)
             return
         if MAC and self.nswin is not None:
             from PyObjCTools import AppHelper
@@ -1205,8 +1207,29 @@ class UIController:
             AppHelper.callAfter(self._mac_place)
         if WIN:
             self._win_place()
-        self.window.evaluate_js("window.app.open(%s)" % state)
+            # Windows может сдвинуть окно уже после показа — ставим к курсору ещё раз
+            threading.Thread(target=self._win_place_later, daemon=True).start()
+        self._push_state(state)
         self.activate()
+
+    def _win_place_later(self):
+        for delay in (0.08, 0.25):
+            time.sleep(delay)
+            if self.visible:
+                self._win_place()
+
+    def _push_state(self, state, delay=0.0):
+        """Отдаём данные странице в отдельном потоке: если движок задумается, ничего не зависнет."""
+        def run():
+            if delay:
+                time.sleep(delay)
+            t = time.time()
+            try:
+                self.window.evaluate_js("window.app.open(%s)" % state)
+                log.info("окно получило данные за %.2f с", time.time() - t)
+            except Exception:
+                log.exception("не удалось передать данные окну")
+        threading.Thread(target=run, daemon=True).start()
 
     def _mac_place(self):
         """Mac: ставим окно у курсора (или по центру) прямо в координатах macOS и показываем поверх всего,
@@ -1244,7 +1267,11 @@ class UIController:
             u = ctypes.windll.user32
             hwnd = self._win_hwnd()
             pt = wt.POINT()
-            u.GetCursorPos(ctypes.byref(pt))
+            if getattr(self, "_cursor", None) and time.time() - self.shown_at < 1:
+                pt.x, pt.y = self._cursor
+            else:
+                u.GetCursorPos(ctypes.byref(pt))
+                self._cursor = (pt.x, pt.y)
 
             class MONITORINFO(ctypes.Structure):
                 _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
@@ -1279,6 +1306,7 @@ class UIController:
 
     # ---------- платформенные мелочи
     def remember_prev(self):
+        self._cursor = None
         try:
             if MAC:
                 from AppKit import NSWorkspace
@@ -1657,9 +1685,9 @@ def run_ui():
             finally:
                 conn.close()
             if cmd == "show":
-                ctl.toggle("history")
+                threading.Thread(target=ctl.toggle, args=("history",), daemon=True).start()
             elif cmd == "settings":
-                ctl.show("settings")
+                threading.Thread(target=ctl.show, args=("settings",), daemon=True).start()
             elif cmd == "quit":
                 window.destroy()
                 return
@@ -1679,6 +1707,8 @@ def run_ui():
                 native = window.native
                 nswin = native if hasattr(native, "contentView") else native.window()
                 try:
+                    if not ctl.settings.get("over_fullscreen", True):
+                        raise RuntimeError("панель выключена в настройках")
                     ctl.panel = make_mac_panel(nswin)
                     ctl.nswin = ctl.panel
                     ctl.panel.setDelegate_(mac_panel_delegate(
@@ -1764,6 +1794,13 @@ class UIProcess:
                 log.warning("окно истории закрылось (код %s), перезапуск", self.proc.returncode)
                 time.sleep(2)
 
+    def restart(self):
+        """Окно перестало отвечать — закрываем процесс окна, он поднимется заново сам."""
+        send_ui("quit")
+        time.sleep(1.5)
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+
     def stop(self):
         self.stopping = True
         send_ui("quit")
@@ -1797,6 +1834,7 @@ def run_tray(sync, ui, first_run=False):
         pystray.MenuItem(lambda item: f"Открыть историю  ({hotkey_label(sync.settings)})",
                          lambda: send_ui("show"), default=True),
         pystray.MenuItem("Настройки…", lambda: send_ui("settings")),
+        pystray.MenuItem("Перезапустить окно", lambda: ui.restart()),
         pystray.MenuItem("⚠ Дать доступ к клавиатуре…", lambda: open_access_settings(),
                          visible=lambda item: not access_ok()),
         pystray.Menu.SEPARATOR,
