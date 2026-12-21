@@ -344,7 +344,8 @@ function render(keepSel) {
     lastPinned = it.pinned;
     let body;
     if (it.kind === "image") {
-      body = `<img class="thumb" src="${it.thumb}">`;
+      body = it.thumb ? `<img class="thumb" src="${it.thumb}">`
+        : `<span class="ficon">${ICON.file}</span><span class="txt">Картинка</span>`;
     } else if (it.kind === "files") {
       const names = it.names;
       const label = names.length === 1 ? names[0] : `${names.length} файла — ${names.join(", ")}`;
@@ -429,6 +430,7 @@ function renderSettings() {
         <button class="chip ${S.save_text ? "on" : ""}" data-chip="save_text">Текст</button>
         <button class="chip ${S.save_images ? "on" : ""}" data-chip="save_images">Картинки</button>
         <button class="chip ${S.save_files ? "on" : ""}" data-chip="save_files">Файлы</button></div></div>
+      ${sw("screenshots", "Новые скриншоты — сразу в историю", OS === "mac" ? "И на второй комп. Даже обычные ⇧⌘3 и ⇧⌘4, которые сохраняются файлом" : "И на второй комп. Даже Win+PrtScn, который сохраняет файлом")}
       ${seg("max_items", "Хранить записей", [[50, "50"], [100, "100"], [200, "200"], [500, "500"]], "Закреплённые не считаются")}
       <div class="opt"><div class="label">Очистить историю<span class="hint">Закреплённые останутся</span></div>
         <button class="btn danger" id="clearBtn">Очистить</button></div>
@@ -460,6 +462,11 @@ function renderSettings() {
     <div class="group-title">Конфиденциальность</div>
     <div class="card">
       ${sw("skip_passwords", "Не сохранять пароли", "Из менеджеров паролей (1Password, Bitwarden, Связка ключей)")}
+    </div>
+    <div class="group-title">Если что-то не работает</div>
+    <div class="card">
+      <div class="opt"><div class="label">Журнал работы<span class="hint">Файлы clipsync.log и ui.log — пришли их, чтобы разобраться</span></div>
+        <button class="btn" id="logsBtn">Открыть</button></div>
     </div>
     <div class="version">ClipSync ${esc(info.version || "")}</div>`;
 }
@@ -498,6 +505,7 @@ $("settings").addEventListener("click", e => {
   }
   if (e.target.id === "hotkeyBtn") { recording ? stopRecording() : startRecording(); return; }
   if (e.target.id === "folderBtn") { api() && api().open_folder(); return; }
+  if (e.target.id === "logsBtn") { api() && api().open_logs(); return; }
   if (e.target.id === "codeBtn") {
     const row = $("codeRow");
     row.innerHTML = `<div class="label">Новый код пары<span class="hint">Введи код со второго компьютера</span></div>

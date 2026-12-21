@@ -70,7 +70,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -84,6 +84,7 @@ DEFAULT_SETTINGS = {
     "theme": "auto",
     "show_time": True, "show_source": True,
     "skip_passwords": True,
+    "screenshots": True,
 }
 # старые варианты горячей клавиши (до своей записи сочетания)
 _OLD_HOTKEYS = {"shift+cmd": ["shift", "cmd"], "alt+cmd": ["alt", "cmd"], "ctrl+cmd": ["ctrl", "cmd"],
@@ -277,6 +278,8 @@ def to_png(data):
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         return data
     im = Image.open(io.BytesIO(data))
+    if im.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+        im = im.convert("RGBA")
     out = io.BytesIO()
     im.save(out, "PNG")
     return out.getvalue()
@@ -287,6 +290,35 @@ def hash_image(png):
     from PIL import Image
     im = Image.open(io.BytesIO(png)).convert("RGB")
     return hashlib.sha256(b"image" + str(im.size).encode() + im.tobytes()).hexdigest()
+
+
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".bmp", ".heic", ".heif"}
+_TEMP_MARKERS = ("/library/", "/private/var/", "/var/folders/", "/tmp/", "\\appdata\\", "\\temp\\",
+                 "telegram", "screenclip")
+
+
+def is_temp_image(path):
+    """Картинка из временной/служебной папки программы (Telegram, «Ножницы»…) — это картинка, а не файл."""
+    p = str(path).lower()
+    return Path(p).suffix in IMAGE_EXT and any(m in p for m in _TEMP_MARKERS)
+
+
+def load_image_file(path, limit=40 * 1024 * 1024):
+    try:
+        f = Path(path)
+        if f.stat().st_size > limit:
+            return None
+        return to_png(f.read_bytes())
+    except Exception:
+        log.warning("не удалось открыть картинку %s", path)
+        return None
+
+
+def looks_like_ref(text):
+    """Текст — это просто ссылка или имя файла рядом с картинкой (так кладут браузеры и мессенджеры)."""
+    t = (text or "").strip()
+    return bool(t) and "\n" not in t and " " not in t and (
+        t.startswith(("http://", "https://", "file://")) or Path(t.lower()).suffix in IMAGE_EXT)
 
 
 def item_hash(kind, data):
@@ -455,17 +487,29 @@ class MacClipboard:
         if skip_secret and types & self.SKIP_TYPES:
             return None   # пароли из менеджеров паролей не сохраняем
         urls = self.pb.readObjectsForClasses_options_([NSURL], {NSPasteboardURLReadingFileURLsOnlyKey: True})
-        if urls:
-            paths = [str(u.path()) for u in urls if u.path()]
-            if paths:
-                return "files", paths
-        s = self.pb.stringForType_(NSPasteboardTypeString)
-        if s:
-            return "text", str(s)
-        for t in (NSPasteboardTypePNG, NSPasteboardTypeTIFF):
+        paths = [str(u.path()) for u in (urls or []) if u.path()]
+        img = None
+        for t in (NSPasteboardTypePNG, NSPasteboardTypeTIFF, "public.jpeg"):
             d = self.pb.dataForType_(t)
             if d:
-                return "image", to_png(bytes(d))
+                try:
+                    img = to_png(bytes(d))
+                    break
+                except Exception:
+                    log.warning("не удалось прочитать картинку типа %s", t)
+        if paths:
+            if len(paths) == 1 and is_temp_image(paths[0]):      # картинка из Telegram и т.п.
+                data = img or load_image_file(paths[0])
+                if data:
+                    return "image", data
+            return "files", paths
+        s = self.pb.stringForType_(NSPasteboardTypeString)
+        if img and (not s or looks_like_ref(str(s))):
+            return "image", img
+        if s:
+            return "text", str(s)
+        if img:
+            return "image", img
         return None
 
     def write(self, kind, data):
@@ -511,29 +555,46 @@ class WinClipboard:
     def read(self, skip_secret=True):
         if not self._open():
             return None
-        has_image = False
+        files, text, has_image = [], None, False
         try:
             if skip_secret and self.cb.IsClipboardFormatAvailable(self.skip_fmt):
                 return None   # менеджеры паролей просят не сохранять
             if self.cb.IsClipboardFormatAvailable(self.con.CF_HDROP):
                 files = list(self.cb.GetClipboardData(self.con.CF_HDROP))
-                if files:
-                    return "files", files
             if self.cb.IsClipboardFormatAvailable(self.con.CF_UNICODETEXT):
-                t = self.cb.GetClipboardData(self.con.CF_UNICODETEXT)
-                if t:
-                    return "text", t
+                text = self.cb.GetClipboardData(self.con.CF_UNICODETEXT)
             has_image = (self.cb.IsClipboardFormatAvailable(self.con.CF_DIB)
                          or self.cb.IsClipboardFormatAvailable(17))  # CF_DIBV5
         finally:
             self.cb.CloseClipboard()
+        if files:
+            if len(files) == 1 and is_temp_image(files[0]):      # «Ножницы», Telegram и т.п.
+                data = (self._grab_image() if has_image else None) or load_image_file(files[0])
+                if data:
+                    return "image", data
+            return "files", files
+        if has_image and (not text or looks_like_ref(text)):
+            data = self._grab_image()
+            if data:
+                return "image", data
+        if text:
+            return "text", text
         if has_image:
+            data = self._grab_image()
+            if data:
+                return "image", data
+        return None
+
+    def _grab_image(self):
+        try:
             from PIL import Image, ImageGrab
             im = ImageGrab.grabclipboard()
             if isinstance(im, Image.Image):
                 out = io.BytesIO()
                 im.save(out, "PNG")
-                return "image", out.getvalue()
+                return out.getvalue()
+        except Exception:
+            log.exception("не удалось прочитать картинку из буфера")
         return None
 
     def write(self, kind, data):
@@ -586,6 +647,85 @@ def make_clipboard():
     if WIN:
         return WinClipboard()
     return FakeClipboard()
+
+
+# ================================================================ скриншоты
+
+def screenshot_dirs():
+    """Папки, куда система сохраняет скриншоты."""
+    dirs = []
+    if MAC:
+        try:
+            r = subprocess.run(["defaults", "read", "com.apple.screencapture", "location"],
+                               capture_output=True, text=True, timeout=3)
+            if r.returncode == 0 and r.stdout.strip():
+                dirs.append(Path(os.path.expanduser(r.stdout.strip())))
+        except Exception:
+            pass
+        dirs.append(Path.home() / "Desktop")
+    elif WIN:
+        home = Path.home()
+        for base in (home / "Pictures", home / "OneDrive" / "Pictures", home / "OneDrive" / "Изображения",
+                     home / "Изображения"):
+            for name in ("Screenshots", "Снимки экрана"):
+                dirs.append(base / name)
+    seen, out = set(), []
+    for d in dirs:
+        if d.is_dir() and str(d) not in seen:
+            seen.add(str(d))
+            out.append(d)
+    return out
+
+
+def is_screenshot_name(name):
+    n = name.lower()
+    if Path(n).suffix not in (".png", ".jpg", ".jpeg"):
+        return False
+    if WIN:
+        return True   # в папке «Снимки экрана» лежат только скриншоты
+    return any(k in n for k in ("снимок экрана", "screenshot", "screen shot", "bildschirmfoto", "capture d"))
+
+
+class ScreenshotWatcher:
+    """Новый скриншот → сразу в буфер обмена (а значит в историю и на второй компьютер)."""
+
+    def __init__(self, sync):
+        self.sync = sync
+        self.started = time.time()
+        self.seen = set()
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        dirs, dirs_at = [], 0
+        while True:
+            time.sleep(1.5)
+            try:
+                if not self.sync.settings.get("screenshots", True):
+                    continue
+                if time.time() - dirs_at > 60:
+                    dirs, dirs_at = screenshot_dirs(), time.time()
+                for d in dirs:
+                    for f in d.iterdir():
+                        if f in self.seen or not is_screenshot_name(f.name):
+                            continue
+                        try:
+                            st = f.stat()
+                        except OSError:
+                            continue
+                        if st.st_mtime < self.started:
+                            self.seen.add(f)
+                            continue
+                        if time.time() - st.st_mtime < 1.0:
+                            continue      # файл ещё дописывается
+                        self.seen.add(f)
+                        data = load_image_file(f)
+                        if data:
+                            log.info("новый скриншот: %s", f.name)
+                            self.sync.clip.write("image", data)
+            except Exception:
+                log.exception("ошибка при поиске скриншотов")
 
 
 # ================================================================ синхронизация
@@ -819,6 +959,9 @@ class Sync:
         with self.lock:
             if h == self.last_hash:
                 return   # это мы сами только что положили — не гоняем по кругу
+        log.info("скопировано: %s%s", kind,
+                 " %d КБ" % (len(data) // 1024) if kind == "image" else "")
+        with self.lock:
             self.last_hash = h
         if self.history and self.settings["save_" + KIND_KEY[kind]]:
             self.history.add(kind, data, h, source=None)
@@ -898,6 +1041,7 @@ class UIController:
         self.settings = get_settings(self.cfg)
         self.history.max_items = int(self.settings["max_items"])
         self.recording = False
+        self.nswin = None
 
     # ---------- данные для страницы
     def items_json(self):
@@ -909,7 +1053,8 @@ class UIController:
                 try:
                     d["thumb"] = thumb_url(it["image"])
                 except Exception:
-                    continue
+                    log.exception("не удалось сделать превью %s", it["image"])
+                    d["thumb"] = ""
             elif it["kind"] == "files":
                 d["names"] = [Path(f).name for f in it["files"]]
                 d["folder"] = any(Path(f).is_dir() for f in it["files"])
@@ -1013,16 +1158,80 @@ class UIController:
         if not self.window:
             return
         self.remember_prev()
-        x, y = self.position()
-        try:
-            self.window.move(x, y)
-        except Exception:
-            log.exception("не удалось сдвинуть окно")
+        if not (MAC and self.nswin is not None) and not WIN:
+            x, y = self.position()
+            try:
+                self.window.move(x, y)
+            except Exception:
+                log.exception("не удалось сдвинуть окно")
         self.shown_at = time.time()
         self.visible = True
+        if MAC and self.nswin is not None:
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(self._mac_place)      # ставим до показа, чтобы окно не «прыгало»
         self.window.show()
+        if MAC and self.nswin is not None:
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(self._mac_place)
+        if WIN:
+            self._win_place()
         self.window.evaluate_js("window.app.open(%s)" % json.dumps(self.state(view), ensure_ascii=False))
         self.activate()
+
+    def _mac_place(self):
+        """Mac: ставим окно у курсора (или по центру) прямо в координатах macOS и показываем поверх всего,
+        в том числе поверх программ во весь экран."""
+        try:
+            from AppKit import NSEvent, NSScreen, NSPointInRect
+            win = self.nswin
+            loc = NSEvent.mouseLocation()
+            scr = next((sc for sc in NSScreen.screens() if NSPointInRect(loc, sc.frame())), NSScreen.mainScreen())
+            vf = scr.visibleFrame()
+            w, h = win.frame().size.width, win.frame().size.height
+            if self.settings.get("position") == "center":
+                x = vf.origin.x + (vf.size.width - w) / 2
+                top = vf.origin.y + vf.size.height - vf.size.height * 0.18
+            else:
+                x, top = loc.x + 2, loc.y - 2          # левый верхний угол — у курсора
+            x = max(vf.origin.x + 6, min(x, vf.origin.x + vf.size.width - w - 6))
+            top = max(vf.origin.y + h + 6, min(top, vf.origin.y + vf.size.height - 6))
+            win.setFrameTopLeftPoint_((x, top))
+            win.setCollectionBehavior_((1 << 0) | (1 << 6) | (1 << 8))   # все рабочие столы, поверх полноэкранных
+            win.setLevel_(101)                                          # уровень всплывающего меню
+            win.orderFrontRegardless()
+            win.makeKeyWindow()
+        except Exception:
+            log.exception("не удалось поставить окно")
+
+    def _win_place(self):
+        """Windows: ставим окно в физических пикселях экрана — так не мешает масштаб 125/150%."""
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            u = ctypes.windll.user32
+            hwnd = self._win_hwnd()
+            pt = wt.POINT()
+            u.GetCursorPos(ctypes.byref(pt))
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            u.GetMonitorInfoW(u.MonitorFromPoint(pt, 2), ctypes.byref(mi))
+            rc = wt.RECT()
+            u.GetWindowRect(hwnd, ctypes.byref(rc))
+            w, h = rc.right - rc.left, rc.bottom - rc.top
+            wa = mi.rcWork
+            if self.settings.get("position") == "center":
+                x = wa.left + (wa.right - wa.left - w) // 2
+                y = wa.top + int((wa.bottom - wa.top) * 0.18)
+            else:
+                x, y = pt.x + 2, pt.y + 2
+            x = max(wa.left + 6, min(x, wa.right - w - 6))
+            y = max(wa.top + 6, min(y, wa.bottom - h - 6))
+            u.SetWindowPos(hwnd, -1, x, y, 0, 0, 0x0001 | 0x0040)   # HWND_TOPMOST, без смены размера, показать
+        except Exception:
+            log.exception("не удалось поставить окно")
 
     def hide(self):
         if not self.visible:
@@ -1233,6 +1442,10 @@ class WebApi:
         open_folder(RECV_DIR)
         return True
 
+    def open_logs(self):
+        open_folder(APP_DIR)
+        return True
+
     def hide(self):
         self._ctl.hide()
         return True
@@ -1323,9 +1536,13 @@ def run_ui():
                 try:
                     native = window.native
                     nswin = native if hasattr(native, "contentView") else native.window()
+                    ctl.nswin = nswin
+                    nswin.setCollectionBehavior_((1 << 0) | (1 << 6) | (1 << 8))
+                    nswin.setLevel_(101)
+                    nswin.setHidesOnDeactivate_(False)
                     _mac_round_corners(nswin)
                 except Exception:
-                    log.exception("не удалось скруглить углы")
+                    log.exception("не удалось настроить окно")
             AppHelper.callAfter(tweak)
         elif WIN:
             try:
@@ -1456,6 +1673,7 @@ def run_tray(sync, ui, first_run=False):
         ic.visible = True
         sync.start()
         ui.start()
+        ScreenshotWatcher(sync).start()
         if first_run:
             threading.Thread(target=welcome, args=(sync,), daemon=True).start()
 
