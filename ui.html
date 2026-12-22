@@ -401,7 +401,7 @@ function setStatus(st) {
   $("accessBanner").hidden = st.access !== false;
   $("dot").className = "dot" + (st.paused ? " paused" : st.online ? " on" : "");
   $("statusText").textContent = st.paused ? "Пауза" : st.online ? st.label : "Нет связи";
-  if (!$("settingsView").hidden) { const el = $("syncState"); if (el) el.innerHTML = syncStateHtml(); const u = $("updateText"); if (u) u.textContent = st.update || ""; }
+  if (!$("settingsView").hidden) { const el = $("syncState"); if (el) { el.innerHTML = syncStateHtml(); $("vpnHint").textContent = vpnHint(); } const u = $("updateText"); if (u) u.textContent = st.update || ""; }
 }
 function applyLook() {
   document.documentElement.dataset.theme = S.theme || "auto";
@@ -421,6 +421,9 @@ function seg(key, label, options, hint) {
   if (!options.some(([v]) => String(S[key]) === String(v))) S[key] = options[0][0];
   return `<div class="opt"><div class="label">${label}${hint ? `<span class="hint">${hint}</span>` : ""}</div><div class="seg" data-k="${key}">` +
     options.map(([v, t]) => `<button data-v="${v}" class="${String(S[key]) === String(v) ? "on" : ""}">${t}</button>`).join("") + `</div></div>`;
+}
+function vpnHint() {
+  return S.sync && status.vpn && !status.online ? "Включён VPN. Разреши в нём доступ к локальной сети" : "";
 }
 function syncStateHtml() {
   if (!S.sync) return '<span class="dot paused"></span> Выключена';
@@ -453,7 +456,7 @@ function renderSettings() {
     <div class="group-title">Синхронизация</div>
     <div class="card">
       ${sw("sync", "Синхронизация с другим компьютером", "Работает, когда оба компа в одном Wi-Fi")}
-      <div class="opt"><div class="label">Состояние</div><div class="status" id="syncState">${syncStateHtml()}</div></div>
+      <div class="opt"><div class="label">Состояние<span class="hint" id="vpnHint">${vpnHint()}</span></div><div class="status" id="syncState">${syncStateHtml()}</div></div>
       <div class="opt"><div class="label">Передавать</div><div class="chips">
         <button class="chip ${S.sync_text ? "on" : ""}" data-chip="sync_text">Текст</button>
         <button class="chip ${S.sync_images ? "on" : ""}" data-chip="sync_images">Картинки</button>

@@ -2,7 +2,7 @@ name: Сборка ClipSync
 
 on:
   push:
-    branches: [main]
+    branches: [main, "test/**"]     # test/… — только проверки, без выпуска
     tags: ["v*"]
   workflow_dispatch:
 
@@ -10,6 +10,19 @@ permissions:
   contents: write
 
 jobs:
+  tests:
+    name: Проверки связи
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pillow cryptography ifaddr
+      - run: |
+          for t in sync2 settings images; do python tests/test_$t.py .; done
+          sudo env "PATH=$PATH" bash tests/test_vpn.sh "$PWD"
+
   mac:
     name: Mac (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
@@ -30,7 +43,10 @@ jobs:
       - name: Компоненты
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller pystray pillow cryptography pynput pywebview pyobjc-framework-Cocoa pyobjc-framework-Quartz
+          pip install pyinstaller pystray pillow cryptography pynput ifaddr ifaddr pywebview pyobjc-framework-Cocoa pyobjc-framework-Quartz
+      - name: Связь мимо VPN
+        timeout-minutes: 3
+        run: python tests/lan_check.py
       - name: Иконка
         run: |
           python build/make_icons.py build
@@ -106,7 +122,10 @@ jobs:
       - name: Компоненты
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller pystray pillow cryptography pynput pywebview pywin32
+          pip install pyinstaller pystray pillow cryptography pynput ifaddr ifaddr pywebview pywin32
+      - name: Связь мимо VPN
+        timeout-minutes: 3
+        run: python tests/lan_check.py
       - name: Иконка
         run: python build/make_icons.py build
       - name: Сборка ClipSync.exe
@@ -155,8 +174,8 @@ jobs:
 
   release:
     name: Выпуск
-    needs: [mac, windows]
-    if: always() && needs.windows.result == 'success' && needs.mac.result == 'success'
+    needs: [mac, windows, tests]
+    if: always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && needs.windows.result == 'success' && needs.mac.result == 'success' && needs.tests.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

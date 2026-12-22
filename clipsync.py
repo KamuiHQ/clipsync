@@ -16,6 +16,7 @@ ClipSync — история буфера обмена + синхронизаци
 import base64
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import logging.handlers
@@ -71,7 +72,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.5"
+VERSION = "1.5.1"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -744,6 +745,108 @@ def recv_exact(sock, n):
     return b"".join(chunks)
 
 
+# ================================================================ сеть: мимо VPN, прямо в домашний Wi-Fi
+
+TUNNEL_WORDS = ("tun", "tap", "ppp", "wireguard", "wintun", "vpn", "ipsec", "tailscale", "zerotier", "nordlynx",
+                "amnezia", "warp", "outline", "xray", "v2ray", "sing-box", "hiddify", "happ", "clash", "mihomo", "meta")
+
+
+class Lan:
+    """Сетевое подключение с адресом IPv4: имя, номер в системе, адрес и подсеть."""
+    def __init__(self, name, index, ip, prefix):
+        self.name, self.index, self.ip = name, index, ip
+        self.net = ipaddress.ip_network("%s/%d" % (ip, prefix), strict=False)
+
+    def __str__(self):
+        return "%s %s/%d" % (self.name, self.ip, self.net.prefixlen)
+
+
+_nets = (0.0, [], [])
+
+
+def networks():
+    """(домашние сети, имена включённых VPN-туннелей). Обновляем не чаще раза в 3 с."""
+    global _nets
+    if time.time() - _nets[0] < 3:
+        return _nets[1], _nets[2]
+    lans, tunnels = [], []
+    try:
+        import ifaddr
+        for ad in ifaddr.get_adapters():
+            for a in ad.ips:
+                if not isinstance(a.ip, str):
+                    continue                     # IPv6 не используем
+                ip = ipaddress.ip_address(a.ip)
+                if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+                    continue
+                title = ad.nice_name if WIN else ad.name
+                if a.network_prefix >= 30 or any(w in title.lower() for w in TUNNEL_WORDS):
+                    tunnels.append(title)
+                elif ip.is_private:
+                    lans.append(Lan(title, ad.index, a.ip, a.network_prefix))
+    except Exception:
+        log.exception("не удалось узнать список сетей")
+    if [str(x) for x in lans] != [str(x) for x in _nets[1]] or tunnels != _nets[2]:
+        log.info("сети: %s; VPN: %s", ", ".join(map(str, lans)) or "нет", ", ".join(tunnels) or "нет")
+    _nets = (time.time(), lans, tunnels)
+    return lans, tunnels
+
+
+def share_port(s):
+    """Один порт слушают несколько наших сокетов: общий и отдельные для каждой домашней сети."""
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+
+
+def lan_socket(lan, kind, port=0):
+    """Сокет, привязанный к конкретной сетевой карте: система не уведёт его в туннель VPN."""
+    s = socket.socket(socket.AF_INET, kind)
+    try:
+        if port:
+            share_port(s)
+        if MAC:
+            s.setsockopt(socket.IPPROTO_IP, 25, lan.index)                          # IP_BOUND_IF
+        elif WIN:
+            s.setsockopt(socket.IPPROTO_IP, 31, struct.pack(">I", lan.index))       # IP_UNICAST_IF
+        else:
+            s.setsockopt(socket.SOL_SOCKET, 25, lan.name.encode() + b"\0")          # SO_BINDTODEVICE
+        s.bind((lan.ip, port))
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def dial(ips, port):
+    """Соединяемся со вторым компьютером: сначала напрямую через домашнюю сеть, потом — как решит система."""
+    lans, _ = networks()
+    error = None
+    for ip in ips:
+        for lan in lans:
+            if ipaddress.ip_address(ip) not in lan.net:
+                continue
+            s = None
+            try:
+                s = lan_socket(lan, socket.SOCK_STREAM)
+                s.settimeout(5)
+                s.connect((ip, port))
+                return s
+            except OSError as e:
+                error = e
+                if s:
+                    s.close()
+    for ip in ips:
+        try:
+            return socket.create_connection((ip, port), timeout=5)
+        except OSError as e:
+            error = error or e
+    raise error or OSError("нет адреса второго компьютера")
+
+
 class Sync:
     def __init__(self, cfg, clip, history=None, data_port=DATA_PORT):
         self.cfg = cfg
@@ -754,6 +857,11 @@ class Sync:
         self.history = history
         self.data_port = data_port
         self.peers = {}
+        self.known_file = APP_DIR / "peers.json"      # последние адреса второго компа: стучимся и напрямую
+        try:
+            self.known = json.loads(self.known_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.known = {}
         self.paused = False
         self.last_hash = None
         self.lock = threading.Lock()
@@ -794,7 +902,7 @@ class Sync:
 
     def write_status(self):
         live = self.live_peers()
-        st = {"online": bool(live), "paused": self.paused, "peers": [p["name"] for p in live],
+        st = {"online": bool(live), "paused": self.paused, "vpn": bool(networks()[1]), "peers": [p["name"] for p in live],
               "label": ", ".join(p["name"] for p in live), "time": time.time()}
         try:
             tmp = APP_DIR / "status.tmp"
@@ -846,20 +954,42 @@ class Sync:
 
     # --- поиск второго компьютера
     def _announce(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        while True:
+            self._announce_once()
+            self.reload_config()
+            self._notify()
+            time.sleep(ANNOUNCE_SECONDS)
+
+    def _announce_once(self):
+        lans, _ = networks()
+        msg = json.dumps({"id": self.id, "name": self.name, "port": self.data_port,
+                          "ips": [x.ip for x in lans]}).encode()
+        token = self.fernet.encrypt(msg)
+        known = {ip for ips in list(self.known.values()) for ip in ips}
+        # через каждую домашнюю сеть отдельно, в обход VPN: всем в подсети и лично второму компу
+        for lan in lans:
+            try:
+                s = lan_socket(lan, socket.SOCK_DGRAM)
+            except OSError as e:
+                log.debug("сеть %s недоступна: %s", lan, e)
+                continue
+            with s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                near = [ip for ip in known if ipaddress.ip_address(ip) in lan.net]
+                for ip in [str(lan.net.broadcast_address), BROADCAST_ADDR, *near]:
+                    self._say_hello(s, token, ip)
+        # и обычным путём, как решит система
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            for ip in [BROADCAST_ADDR, *known]:
+                self._say_hello(s, token, ip)
+
+    @staticmethod
+    def _say_hello(s, token, ip):
         try:
-            while True:
-                msg = json.dumps({"id": self.id, "name": self.name, "port": self.data_port}).encode()
-                try:
-                    s.sendto(self.fernet.encrypt(msg), (BROADCAST_ADDR, DISCOVERY_PORT))
-                except OSError as e:
-                    log.debug("объявление не ушло: %s", e)
-                self.reload_config()
-                self._notify()
-                time.sleep(ANNOUNCE_SECONDS)
-        finally:
-            s.close()
+            s.sendto(token, (ip, DISCOVERY_PORT))
+        except OSError as e:
+            log.debug("объявление на %s не ушло: %s", ip, e)
 
     def _listen(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -879,23 +1009,61 @@ class Sync:
                     continue
                 if info.get("id") == self.id:
                     continue
-                self.add_peer(info["id"], ip, int(info["port"]), info.get("name", ip))
+                self.add_peer(info["id"], ip, int(info["port"]), info.get("name", ip), info.get("ips"))
         finally:
             s.close()
 
-    def add_peer(self, pid, ip, port, name):
-        self.peers[pid] = {"ip": ip, "port": port, "name": name, "seen": time.time()}
+    def add_peer(self, pid, ip, port, name, ips=None):
+        # адреса из домашней сети — первыми: адрес отправителя мог подмениться туннелем
+        ips = [str(ipaddress.IPv4Address(x)) for x in dict.fromkeys([ip, *(ips or [])])][:8]
+        lans, _ = networks()
+        ips.sort(key=lambda x: not any(ipaddress.ip_address(x) in lan.net for lan in lans))
+        self.peers[pid] = {"ips": ips, "port": port, "name": name, "seen": time.time()}
+        if self.known.get(pid) != ips:
+            self.known = {pid: ips, **{k: v for k, v in self.known.items() if k != pid}}
+            self.known = dict(list(self.known.items())[:4])
+            log.info("второй компьютер %s: %s", name, ", ".join(ips))
+            try:
+                self.known_file.write_text(json.dumps(self.known), encoding="utf-8")
+            except OSError:
+                pass
         self._notify()
 
     # --- приём
     def _server(self):
+        """Общий приём плюс по отдельному сокету на каждую домашнюю сеть:
+        ответы с такого сокета тоже идут мимо VPN."""
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        share_port(srv)
         srv.bind(("", self.data_port))
         srv.listen(5)
+        srv.settimeout(3)
+        active = {}
         while True:
+            for lan in networks()[0]:
+                key = (lan.ip, lan.index)
+                if key not in active or not active[key].is_alive():
+                    active[key] = threading.Thread(target=self._serve_lan, args=(lan,), daemon=True)
+                    active[key].start()
+            self._accept(srv)
+
+    def _serve_lan(self, lan):
+        try:
+            with lan_socket(lan, socket.SOCK_STREAM, self.data_port) as srv:
+                srv.listen(5)
+                srv.settimeout(3)
+                while any((x.ip, x.index) == (lan.ip, lan.index) for x in networks()[0]):
+                    self._accept(srv)
+        except OSError as e:
+            log.warning("не удалось слушать в сети %s: %s", lan, e)
+            time.sleep(60)          # не повторяем каждые 3 секунды, общий приём всё равно работает
+
+    def _accept(self, srv):
+        try:
             conn, addr = srv.accept()
-            threading.Thread(target=self._handle, args=(conn, addr), daemon=True).start()
+        except socket.timeout:
+            return
+        threading.Thread(target=self._handle, args=(conn, addr), daemon=True).start()
 
     def _handle(self, conn, addr):
         try:
@@ -993,7 +1161,7 @@ class Sync:
 
     def _send(self, peer, token, kind):
         try:
-            with socket.create_connection((peer["ip"], peer["port"]), timeout=10) as s:
+            with dial(peer["ips"], peer["port"]) as s:
                 s.settimeout(120)
                 s.sendall(struct.pack(">Q", len(token)) + token)
             log.info("отправлено на %s: %s", peer["name"], kind)
@@ -2158,6 +2326,7 @@ def selftest():
             import win32clipboard  # noqa: F401
             import win32com.client  # noqa: F401
             import webview.platforms.winforms  # noqa: F401
+        import ifaddr  # noqa: F401
         make_fernet("TEST-2345")
         report.append("ok")
         code = 0
