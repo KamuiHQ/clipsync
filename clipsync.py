@@ -21,6 +21,7 @@ import logging
 import logging.handlers
 import os
 import secrets
+import shutil
 import socket
 import sqlite3
 import struct
@@ -70,7 +71,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.4.1"
+VERSION = "1.5"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -86,6 +87,7 @@ DEFAULT_SETTINGS = {
     "skip_passwords": True,
     "screenshots": True,
     "over_fullscreen": True,
+    "auto_update": True,
 }
 # старые варианты горячей клавиши (до своей записи сочетания)
 _OLD_HOTKEYS = {"shift+cmd": ["shift", "cmd"], "alt+cmd": ["alt", "cmd"], "ctrl+cmd": ["ctrl", "cmd"],
@@ -1094,7 +1096,7 @@ class UIController:
             "solid": WIN,
             "items": self.items_json(),
             "settings": self.settings,
-            "status": dict(read_status(), access=access_ok()),
+            "status": dict(read_status(), access=access_ok(), update=read_update().get("text", "")),
             "info": {"code": self.cfg.get("code", ""), "name": self.cfg.get("name", ""), "version": VERSION},
         }
 
@@ -1573,7 +1575,7 @@ class WebApi:
         return self._ctl.items_json()
 
     def get_status(self):
-        return dict(read_status(), access=access_ok())
+        return dict(read_status(), access=access_ok(), update=read_update().get("text", ""))
 
     def open_access(self):
         open_access_settings()
@@ -1606,6 +1608,10 @@ class WebApi:
 
     def open_folder(self):
         open_folder(RECV_DIR)
+        return True
+
+    def check_update(self):
+        request_update()
         return True
 
     def open_logs(self):
@@ -1850,6 +1856,208 @@ class UIProcess:
             self.proc.kill()
 
 
+# ================================================================ автообновление
+
+UPDATE_URL = os.environ.get("CLIPSYNC_UPDATE_URL",
+                            "https://github.com/KamuiHQ/clipsync/releases/download/latest").rstrip("/")
+UPDATE_DELAY = float(os.environ.get("CLIPSYNC_UPDATE_DELAY", 60))   # первая проверка после запуска
+UPDATE_EVERY = 6 * 3600
+UPDATE_STATE = APP_DIR / "update.json"
+UPDATE_REQUEST = APP_DIR / "update.request"      # окно настроек просит основной процесс проверить сейчас
+
+
+class UpdateError(Exception):
+    """Ошибка, текст которой можно показать в настройках."""
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in str(v).split("."))
+
+
+def read_update():
+    try:
+        return json.loads(UPDATE_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def request_update():
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    UPDATE_REQUEST.write_text("1")
+
+
+def run_quiet(cmd):
+    kw = {"creationflags": 0x08000000} if WIN else {}      # без мелькающего чёрного окна
+    return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", stdin=subprocess.DEVNULL, **kw)
+
+
+def fetch(url, dest):
+    """Скачиваем системным curl — он есть и на Mac, и на Windows 10/11 и знает системные сертификаты."""
+    curl = (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe") if WIN else "/usr/bin/curl"
+    r = run_quiet([curl, "-fsSL", "--proto-redir", "=https", "--connect-timeout", "20", "--max-time", "1200",
+                   "-o", dest, url])
+    if r.returncode:
+        log.warning("не скачалось %s: %s", url, r.stderr.strip())
+        raise UpdateError("Не удалось связаться с сервером обновлений")
+
+
+def update_asset():
+    if WIN:
+        return "ClipSync-Setup.exe"
+    import platform
+    return "ClipSync-Mac-%s.dmg" % ("apple-silicon" if platform.machine() == "arm64" else "intel")
+
+
+class Updater:
+    """Сам проверяет новую версию, скачивает, сверяет контрольную сумму, ставит и перезапускает ClipSync."""
+
+    def __init__(self, before_exit):
+        self.before_exit = before_exit
+
+    def start(self):
+        if FROZEN:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    def _say(self, text, **extra):
+        st = read_update()
+        st.update(extra, text=text, time=time.time())
+        tmp = UPDATE_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, UPDATE_STATE)
+
+    def _loop(self):
+        self._after_restart()
+        next_check = time.time() + UPDATE_DELAY
+        while True:
+            time.sleep(1)
+            manual = UPDATE_REQUEST.exists()
+            if not manual and time.time() < next_check:
+                continue
+            next_check = time.time() + UPDATE_EVERY
+            try:
+                if manual:
+                    UPDATE_REQUEST.unlink()
+                elif not get_settings(load_config()).get("auto_update", True):
+                    continue
+                self.check(manual)
+            except UpdateError as e:
+                self._say(str(e))
+            except Exception:
+                log.exception("обновление не удалось")
+                self._say("Не получилось обновить, подробности в журнале")
+
+    def _after_restart(self):
+        """Прошлый запуск закончился установкой — запоминаем, чем она закончилась."""
+        try:
+            UPDATE_REQUEST.unlink(missing_ok=True)
+            st = read_update()
+            if st.get("installing"):
+                ok = version_tuple(st["tried"]) <= version_tuple(VERSION)
+                log.info("обновление до %s: %s", st["tried"], "готово" if ok else "не установилось")
+                self._say("Обновлено до %s" % VERSION if ok else "Не получилось установить %s" % st["tried"],
+                          installing=False)
+            shutil.rmtree(APP_DIR / "update", ignore_errors=True)
+        except Exception:
+            log.exception("не удалось прочитать состояние обновления")
+
+    def check(self, manual=False):
+        self._say("Проверяю…")
+        folder = APP_DIR / "update"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        fetch(UPDATE_URL + "/latest.json", folder / "latest.json")
+        info = json.loads((folder / "latest.json").read_text(encoding="utf-8"))
+        new = info["version"]
+        if version_tuple(new) <= version_tuple(VERSION):
+            self._say("Установлена последняя версия")
+            return
+        st = read_update()
+        if not manual and st.get("tried") == new and time.time() - st.get("tried_at", 0) < 24 * 3600:
+            self._say("Версия %s не установилась, попробую позже" % new)     # не перезапускаемся по кругу
+            return
+        name = update_asset()
+        want = (info.get("files") or {}).get(name)
+        if not want:
+            raise UpdateError("Для этого компьютера версии %s пока нет" % new)
+        self._say("Скачиваю %s…" % new)
+        log.info("обновление: %s → %s", VERSION, new)
+        file = folder / name
+        fetch(UPDATE_URL + "/" + name, file)
+        if hashlib.sha256(file.read_bytes()).hexdigest() != want:
+            raise UpdateError("Файл обновления скачался с ошибкой, попробую позже")
+        self._say("Устанавливаю %s…" % new, tried=new, tried_at=time.time())
+        if MAC:
+            self._install_mac(file, folder)
+        else:
+            self._install_win(file)
+
+    def _finish(self, cmd):
+        """Запускаем отдельный процесс, который доделает обновление, и выходим."""
+        self._say(read_update()["text"], installing=True)
+        kw = {"creationflags": 0x00000008 | 0x00000200} if WIN else {"start_new_session": True}
+        subprocess.Popen([str(c) for c in cmd], cwd=str(Path.home()), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"), **kw)
+        self.before_exit()
+        os._exit(0)
+
+    def _install_win(self, setup_exe):
+        # установщик сам дождётся закрытия ClipSync и в конце запустит новую версию
+        self._finish([setup_exe, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1",
+                      "/LOG=%s" % (APP_DIR / "update.log")])
+
+    def _install_mac(self, dmg, folder):
+        app = Path(sys.executable).resolve().parents[2]
+        if app.suffix != ".app" or str(app).startswith("/Volumes/") or "AppTranslocation" in str(app):
+            raise UpdateError("Перетащи ClipSync в «Программы», тогда он сможет обновляться сам")
+        new, old = app.with_name(".ClipSync-new.app"), app.with_name(".ClipSync-old.app")
+        mount = folder / "dmg"
+        mount.mkdir(exist_ok=True)
+        try:
+            for p in (new, old):
+                if p.exists():
+                    shutil.rmtree(p)
+            self._must(["/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
+                        "-mountpoint", mount, dmg])
+            try:
+                self._must(["/usr/bin/ditto", mount / "ClipSync.app", new])
+            finally:
+                run_quiet(["/usr/bin/hdiutil", "detach", "-force", mount])
+            if self._signer(new) != self._signer(app):
+                raise UpdateError("У обновления другая подпись, не ставлю")
+            os.rename(app, old)
+            try:
+                os.rename(new, app)
+            except OSError:
+                os.rename(old, app)
+                raise
+        except (OSError, shutil.Error):
+            log.exception("нет доступа к папке с программой")
+            shutil.rmtree(new, ignore_errors=True)
+            raise UpdateError("macOS не разрешил обновить. Включи ClipSync в «Конфиденциальность и безопасность» → «Управление приложениями»")
+        except UpdateError:
+            shutil.rmtree(new, ignore_errors=True)
+            raise
+        self._finish(["/bin/sh", "-c",
+                      'while kill -0 "$1" 2>/dev/null; do sleep 0.3; done; sleep 1; rm -rf "$2"; open -n "$3"',
+                      "sh", os.getpid(), old, app])
+
+    @staticmethod
+    def _must(cmd):
+        r = run_quiet(cmd)
+        if r.returncode:
+            log.error("%s: %s", cmd[0], (r.stderr or r.stdout).strip())
+            raise OSError("%s завершился с кодом %s" % (cmd[0], r.returncode))
+
+    @staticmethod
+    def _signer(app):
+        """Требование подписи: пока оно то же, macOS не сбрасывает выданные разрешения."""
+        out = run_quiet(["/usr/bin/codesign", "-d", "-r-", app]).stdout
+        line = next((x for x in out.splitlines() if "designated =>" in x), "")
+        return "без постоянной подписи" if "cdhash" in line or not line else line.split("=>", 1)[1].strip()
+
+
 def run_tray(sync, ui, first_run=False):
     import pystray
 
@@ -1866,6 +2074,15 @@ def run_tray(sync, ui, first_run=False):
         update_settings({"sync": not sync.settings["sync"]})
         sync.reload_config(force=True)
 
+    def check_updates(icon, item):
+        request_update()
+        send_ui("settings")
+
+    def before_update():
+        ui.stop()
+        if WIN:
+            icon.visible = False      # иначе возле часов останется «призрак» старого значка
+
     def quit_app(icon, item):
         ui.stop()
         icon.stop()
@@ -1875,6 +2092,7 @@ def run_tray(sync, ui, first_run=False):
         pystray.MenuItem(lambda item: f"Открыть историю  ({hotkey_label(sync.settings)})",
                          lambda: send_ui("show"), default=True),
         pystray.MenuItem("Настройки…", lambda: send_ui("settings")),
+        pystray.MenuItem("Проверить обновления", check_updates),
         pystray.MenuItem("Перезапустить окно", lambda: ui.restart()),
         pystray.MenuItem("⚠ Дать доступ к клавиатуре…", lambda: open_access_settings(),
                          visible=lambda item: not access_ok()),
@@ -1906,6 +2124,7 @@ def run_tray(sync, ui, first_run=False):
         sync.start()
         ui.start()
         ScreenshotWatcher(sync).start()
+        Updater(before_update).start()
         if first_run:
             threading.Thread(target=welcome, args=(sync,), daemon=True).start()
 

@@ -45,6 +45,17 @@ Filename: "taskkill"; Parameters: "/F /IM ClipSync.exe"; Flags: runhidden; RunOn
 Type: files; Name: "{userstartup}\ClipSync.lnk"
 
 [Code]
+// Автообновление (/UPDATE=1): в конце снова запускаем ClipSync, даже если установка не удалась
+procedure DeinitializeSetup();
+var
+  Code: Integer;
+  App: String;
+begin
+  App := ExpandConstant('{localappdata}\Programs\ClipSync\ClipSync.exe');
+  if (ExpandConstant('{param:UPDATE|0}') = '1') and FileExists(App) then
+    Exec(App, '', ExtractFileDir(App), SW_SHOWNORMAL, ewNoWait, Code);
+end;
+
 // Закрываем все копии ClipSync (значок, окно, старая версия на Python) и убеждаемся, что они закрылись
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

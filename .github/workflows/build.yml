@@ -85,6 +85,11 @@ jobs:
           cp -R dist/ClipSync.app dmg/
           ln -s /Applications dmg/Applications
           hdiutil create -volname ClipSync -srcfolder dmg -ov -format UDZO "ClipSync-Mac-${{ matrix.arch }}.dmg"
+      - name: Проверка автообновления
+        timeout-minutes: 6
+        run: |
+          mkdir -p ~/Applications && ditto dist/ClipSync.app ~/Applications/ClipSync.app
+          python build/update_check.py ~/Applications/ClipSync.app/Contents/MacOS/ClipSync "ClipSync-Mac-${{ matrix.arch }}.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: ClipSync-Mac-${{ matrix.arch }}
@@ -137,6 +142,12 @@ jobs:
         shell: pwsh
         timeout-minutes: 5
         run: ./build/install_check.ps1
+      - name: Проверка автообновления
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          python build/update_check.py "$env:LOCALAPPDATA\Programs\ClipSync\ClipSync.exe" dist/ClipSync-Setup.exe
+          if ($LASTEXITCODE -ne 0) { Get-Content "$HOME\.clipsync\update.log" -Tail 40 -ErrorAction SilentlyContinue; exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: ClipSync-Windows
@@ -145,9 +156,10 @@ jobs:
   release:
     name: Выпуск
     needs: [mac, windows]
-    if: always() && needs.windows.result == 'success'
+    if: always() && needs.windows.result == 'success' && needs.mac.result == 'success'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: out
@@ -157,6 +169,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          python3 build/make_manifest.py out
           ls -la out
           TAG=${GITHUB_REF_NAME}
           if [[ "$GITHUB_REF" != refs/tags/* ]]; then TAG=latest; fi

@@ -401,7 +401,7 @@ function setStatus(st) {
   $("accessBanner").hidden = st.access !== false;
   $("dot").className = "dot" + (st.paused ? " paused" : st.online ? " on" : "");
   $("statusText").textContent = st.paused ? "Пауза" : st.online ? st.label : "Нет связи";
-  if (!$("settingsView").hidden) { const el = $("syncState"); if (el) el.innerHTML = syncStateHtml(); }
+  if (!$("settingsView").hidden) { const el = $("syncState"); if (el) el.innerHTML = syncStateHtml(); const u = $("updateText"); if (u) u.textContent = st.update || ""; }
 }
 function applyLook() {
   document.documentElement.dataset.theme = S.theme || "auto";
@@ -478,6 +478,12 @@ function renderSettings() {
     <div class="card">
       ${sw("skip_passwords", "Не сохранять пароли", "Из менеджеров паролей (1Password, Bitwarden, Связка ключей)")}
     </div>
+    <div class="group-title">Обновления</div>
+    <div class="card">
+      ${sw("auto_update", "Обновлять автоматически", "ClipSync сам скачает новую версию и перезапустится")}
+      <div class="opt"><div class="label">Версия ${esc(info.version || "")}<span class="hint" id="updateText">${esc(status.update || "")}</span></div>
+        <button class="btn" id="updateBtn">Проверить</button></div>
+    </div>
     <div class="group-title">Если что-то не работает</div>
     <div class="card">
       <div class="opt"><div class="label">Журнал работы<span class="hint">Файлы clipsync.log и ui.log — пришли их, чтобы разобраться</span></div>
@@ -520,6 +526,7 @@ $("settings").addEventListener("click", e => {
   }
   if (e.target.id === "hotkeyBtn") { recording ? stopRecording() : startRecording(); return; }
   if (e.target.id === "folderBtn") { api() && api().open_folder(); return; }
+  if (e.target.id === "updateBtn") { $("updateText").textContent = "Проверяю…"; if (api()) api().check_update(); return; }
   if (e.target.id === "logsBtn") { api() && api().open_logs(); return; }
   if (e.target.id === "codeBtn") {
     const row = $("codeRow");
