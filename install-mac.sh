@@ -30,7 +30,7 @@ cp "$DIR/clipsync.py" "$DIR/ui.html" "$APP/"
 echo "Ставлю компоненты (минута-две)…"
 "$PY" -m venv "$APP/venv"
 "$APP/venv/bin/python" -m pip install -q --upgrade pip
-"$APP/venv/bin/python" -m pip install -q pystray pillow cryptography pynput ifaddr pyobjc-framework-Cocoa pyobjc-framework-Quartz pywebview
+"$APP/venv/bin/python" -m pip install -q pystray pillow cryptography pynput ifaddr send2trash pyobjc-framework-Cocoa pyobjc-framework-Quartz pywebview
 
 echo
 read -r -p "Код пары со второго компьютера (если ставишь первый раз — просто нажми Enter): " CODE

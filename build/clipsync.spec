@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(SPECPATH).parent
 MAC = sys.platform == "darwin"
 WIN = sys.platform.startswith("win")
-VERSION = "1.5.1"
+VERSION = "1.6"
 
 hidden = [
     "pystray._darwin" if MAC else "pystray._win32",
@@ -14,6 +14,7 @@ hidden = [
     "pynput.mouse._darwin" if MAC else "pynput.mouse._win32",
     "PIL.ImageTk",
     "ifaddr",
+    "send2trash",
 ]
 if WIN:
     hidden += ["win32com.client", "win32clipboard", "win32con", "webview.platforms.winforms", "webview.platforms.edgechromium"]

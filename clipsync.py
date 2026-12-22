@@ -21,6 +21,7 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -72,7 +73,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.5.1"
+VERSION = "1.6"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -81,6 +82,7 @@ DEFAULT_SETTINGS = {
     "position": "cursor",
     "save_text": True, "save_images": True, "save_files": True,
     "max_items": 200,
+    "keep_files_days": 30,           # полученные файлы, 0 — без срока
     "sync": True,
     "sync_text": True, "sync_images": True, "sync_files": True,
     "theme": "auto",
@@ -378,6 +380,94 @@ def unpack_files(zbytes, names):
     return [str(dest / n) for n in names if (dest / n).exists()]
 
 
+# ================================================================ уборка полученных файлов
+
+RECV_NAME = re.compile(r"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)(_\d+)?")
+
+
+def received_folder(path):
+    """Папка одной передачи (Загрузки/ClipSync/2026-12-22_17-46-00), в которой лежит файл, или None.
+    Всё, что ClipSync не создавал сам, сюда не попадает — такие файлы мы не трогаем."""
+    try:
+        parts = Path(path).relative_to(RECV_DIR).parts
+    except ValueError:
+        return None
+    return RECV_DIR / parts[0] if parts and RECV_NAME.fullmatch(parts[0]) else None
+
+
+def received_at(folder):
+    return time.mktime(time.strptime(RECV_NAME.fullmatch(folder.name).group(1), "%Y-%m-%d_%H-%M-%S"))
+
+
+def last_touched(folder):
+    """Когда файлы получены или в последний раз изменены."""
+    times = [received_at(folder)]
+    for f in folder.rglob("*"):
+        try:
+            if f.is_file():
+                times.append(f.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times)
+
+
+def to_trash(folder):
+    """Только в корзину: если не вышло, файлы остаются на месте."""
+    try:
+        from send2trash import send2trash
+        send2trash(str(folder))
+        log.info("в корзину: %s", folder.name)
+        return True
+    except Exception as e:
+        log.warning("не удалось убрать в корзину %s: %s", folder, e)
+        return False
+
+
+def remove_image(path):
+    p = Path(path)
+    p.unlink(missing_ok=True)
+    p.with_name("t_" + p.stem + ".png").unlink(missing_ok=True)      # маленькая копия для списка
+
+
+def clean_up(history, days):
+    """Полученные файлы старше days дней — в корзину вместе с их записями; лишние превью — удалить."""
+    for t in IMG_DIR.glob("t_*.png"):
+        if not t.with_name(t.name[2:]).exists():
+            t.unlink(missing_ok=True)
+    if not days or not RECV_DIR.is_dir():
+        return
+    limit = time.time() - days * 86400
+    for folder in list(RECV_DIR.iterdir()):
+        try:
+            if not folder.is_dir() or folder.is_symlink() or received_folder(folder) is None:
+                continue
+            uses = [it for it in history.items() if any(received_folder(f) == folder for f in it["files"])]
+            if any(it["pinned"] or it["created"] > limit for it in uses) or last_touched(folder) > limit:
+                continue
+            if to_trash(folder):
+                for it in uses:
+                    history.delete(it["id"])
+        except (OSError, ValueError) as e:
+            log.warning("уборка, пропускаю %s: %s", folder, e)
+
+
+class Cleaner:
+    def __init__(self, sync):
+        self.sync = sync
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        time.sleep(120)
+        while True:
+            try:
+                clean_up(self.sync.history, int(self.sync.settings["keep_files_days"]))
+            except Exception:
+                log.exception("ошибка при уборке")
+            time.sleep(6 * 3600)
+
+
 # ================================================================ история
 
 class History:
@@ -411,7 +501,8 @@ class History:
             self.db.execute(
                 """INSERT INTO items(hash, kind, text, files, image, source, created)
                    VALUES(?,?,?,?,?,?,?)
-                   ON CONFLICT(hash) DO UPDATE SET created=excluded.created, source=excluded.source""",
+                   ON CONFLICT(hash) DO UPDATE SET created=excluded.created, source=excluded.source,
+                       files=excluded.files""",
                 (h, kind, text, files, image, source, time.time()))
             self.db.commit()
         self.prune()
@@ -435,7 +526,7 @@ class History:
             self.db.execute("DELETE FROM items WHERE id=?", (item_id,))
             self.db.commit()
         if row and row[0]:
-            Path(row[0]).unlink(missing_ok=True)
+            remove_image(row[0])
 
     def toggle_pin(self, item_id):
         with self.lock:
@@ -455,19 +546,31 @@ class History:
             self.db.commit()
         for (img,) in rows:
             if img:
-                Path(img).unlink(missing_ok=True)
+                remove_image(img)
 
     def prune(self):
         with self.lock:
             rows = self.db.execute(
-                "SELECT id, image FROM items WHERE pinned=0 ORDER BY created DESC LIMIT -1 OFFSET ?",
+                "SELECT id, image, files FROM items WHERE pinned=0 ORDER BY created DESC LIMIT -1 OFFSET ?",
                 (int(self.max_items),)).fetchall()
-            for item_id, _ in rows:
+            for item_id, _, _ in rows:
                 self.db.execute("DELETE FROM items WHERE id=?", (item_id,))
             self.db.commit()
-        for _, img in rows:
+        for _, img, _ in rows:
             if img:
-                Path(img).unlink(missing_ok=True)
+                remove_image(img)
+        self._trash_received([f for r in rows if r[2] for f in json.loads(r[2])])
+
+    def _trash_received(self, files):
+        """Запись вышла за лимит — её полученные файлы больше не нужны."""
+        folders = {received_folder(f) for f in files} - {None}
+        if not folders:
+            return
+        used = {received_folder(f) for it in self.items() for f in it["files"]}
+        for folder in folders - used:
+            # файл правили после получения — значит, с ним работают; он уйдёт позже, по сроку
+            if folder.is_dir() and last_touched(folder) < received_at(folder) + 300:
+                to_trash(folder)
 
 
 # ================================================================ буфер обмена: Mac
@@ -2292,6 +2395,7 @@ def run_tray(sync, ui, first_run=False):
         sync.start()
         ui.start()
         ScreenshotWatcher(sync).start()
+        Cleaner(sync).start()
         Updater(before_update).start()
         if first_run:
             threading.Thread(target=welcome, args=(sync,), daemon=True).start()
@@ -2327,6 +2431,11 @@ def selftest():
             import win32com.client  # noqa: F401
             import webview.platforms.winforms  # noqa: F401
         import ifaddr  # noqa: F401
+        if os.environ.get("CLIPSYNC_SELFTEST_OUT"):
+            probe = Path.home() / "clipsync-trash-test"
+            probe.mkdir(exist_ok=True)
+            (probe / "f.txt").write_text("1")
+            assert to_trash(probe) and not probe.exists(), "корзина не работает"
         make_fernet("TEST-2345")
         report.append("ok")
         code = 0

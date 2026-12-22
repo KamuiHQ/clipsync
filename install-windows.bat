@@ -25,7 +25,7 @@ copy /Y "%~dp0ui.html" "%APP%\ui.html" >nul
 echo Ставлю компоненты (минута-две)...
 %PY% -m venv "%APP%\venv"
 "%APP%\venv\Scripts\python.exe" -m pip install -q --upgrade pip
-"%APP%\venv\Scripts\python.exe" -m pip install -q pystray pillow cryptography pynput ifaddr pywin32 pywebview
+"%APP%\venv\Scripts\python.exe" -m pip install -q pystray pillow cryptography pynput ifaddr send2trash pywin32 pywebview
 if errorlevel 1 (
   echo Не получилось поставить компоненты. Проверь интернет и запусти ещё раз.
   pause
