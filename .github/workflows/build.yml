@@ -105,6 +105,7 @@ jobs:
         timeout-minutes: 6
         run: |
           mkdir -p ~/Applications && ditto dist/ClipSync.app ~/Applications/ClipSync.app
+          bash build/mac_install_check.sh "ClipSync-Mac-${{ matrix.arch }}.dmg"
           python build/update_check.py ~/Applications/ClipSync.app/Contents/MacOS/ClipSync "ClipSync-Mac-${{ matrix.arch }}.dmg"
       - uses: actions/upload-artifact@v4
         with:

@@ -19,4 +19,5 @@ Start-Sleep 4      # the tray process restarts its window after 2 s, so wait lon
 $left = @(Get-Process ClipSync -ErrorAction SilentlyContinue)
 Write-Host "running after update: $($left.Count)"
 if ($left.Count -ne 0) { throw 'installer did not close ClipSync' }
-Write-Host 'OK: installer closes ClipSync'
+if (-not (Select-String -Path "$HOME\.clipsync\clipsync.log" -Pattern 'quit.request' -Quiet)) { throw 'app ignored quit.request' }
+Write-Host 'OK: installer closes ClipSync, app quits by itself'

@@ -72,7 +72,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -2031,6 +2031,7 @@ UPDATE_URL = os.environ.get("CLIPSYNC_UPDATE_URL",
 UPDATE_DELAY = float(os.environ.get("CLIPSYNC_UPDATE_DELAY", 60))   # первая проверка после запуска
 UPDATE_EVERY = 6 * 3600
 UPDATE_STATE = APP_DIR / "update.json"
+QUIT_REQUEST = APP_DIR / "quit.request"          # установщик просит ClipSync закрыться
 UPDATE_REQUEST = APP_DIR / "update.request"      # окно настроек просит основной процесс проверить сейчас
 
 
@@ -2077,6 +2078,98 @@ def update_asset():
     return "ClipSync-Mac-%s.dmg" % ("apple-silicon" if platform.machine() == "arm64" else "intel")
 
 
+def must(cmd):
+    r = run_quiet(cmd)
+    if r.returncode:
+        log.error("%s: %s", cmd[0], (r.stderr or r.stdout).strip())
+        raise OSError("%s завершился с кодом %s" % (cmd[0], r.returncode))
+
+
+def signer(app):
+    """Требование подписи: пока оно то же, macOS не сбрасывает выданные разрешения."""
+    out = run_quiet(["/usr/bin/codesign", "-d", "-r-", app]).stdout
+    line = next((x for x in out.splitlines() if "designated =>" in x), "")
+    return "без постоянной подписи" if "cdhash" in line or not line else line.split("=>", 1)[1].strip()
+
+
+def replace_app(source, app, same_signer=False):
+    """Mac: ставим source на место app. Возвращает папку со старой версией (её можно удалить) или None."""
+    new, old = app.with_name(".ClipSync-new.app"), app.with_name(".ClipSync-old.app")
+    try:
+        for p in (new, old):
+            if p.exists():
+                shutil.rmtree(p)
+        must(["/usr/bin/ditto", source, new])
+        if same_signer and signer(new) != signer(app):
+            raise UpdateError("У обновления другая подпись, не ставлю")
+        had = app.exists()
+        if had:
+            os.rename(app, old)
+        try:
+            os.rename(new, app)
+        except OSError:
+            if had:
+                os.rename(old, app)
+            raise
+        return old if had else None
+    except (OSError, UpdateError):
+        shutil.rmtree(new, ignore_errors=True)
+        raise
+
+
+def quit_running_mac():
+    """Закрываем все другие копии ClipSync: сначала просим по-хорошему, потом сами."""
+    def others():
+        out = run_quiet(["/usr/bin/pgrep", "-f", "/ClipSync.app/Contents/MacOS/ClipSync"]).stdout
+        return [int(x) for x in out.split() if int(x) != os.getpid()]
+
+    if not others():
+        return
+    QUIT_REQUEST.write_text("1")
+    for i in range(30):
+        time.sleep(0.3)
+        if not others():
+            break
+        if i == 12:      # старые версии просьбу не понимают; снимаем с автозапуска, чтобы система не подняла снова
+            run_quiet(["/bin/launchctl", "bootout", "gui/%d/com.clipsync.agent" % os.getuid()])
+        if i >= 14:
+            for pid in others():
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+    QUIT_REQUEST.unlink(missing_ok=True)
+
+
+def install_from_dmg():
+    """Mac: ClipSync открыли прямо из скачанного образа — ставим его в «Программы» сами и запускаем оттуда."""
+    if not (MAC and FROZEN):
+        return False
+    here = Path(sys.executable).resolve().parents[2]
+    if not (str(here).startswith("/Volumes/") or "AppTranslocation" in str(here)):
+        return False
+    app = Path("/Applications/ClipSync.app")
+    if not os.access("/Applications", os.W_OK):
+        app = Path.home() / "Applications" / "ClipSync.app"
+        app.parent.mkdir(exist_ok=True)
+    log.info("установка %s из %s в %s", VERSION, here, app)
+    try:
+        quit_running_mac()
+        old = replace_app(here, app)
+        if old:
+            shutil.rmtree(old, ignore_errors=True)
+        run_quiet(["/usr/bin/xattr", "-dr", "com.apple.quarantine", app])
+        must(["/usr/bin/open", "-n", app])
+        text = "ClipSync %s установлен и запущен. Значок — в строке меню сверху." % VERSION
+    except Exception:
+        log.exception("не удалось установить")
+        text = "Не получилось установить сам. Перетащи ClipSync в папку «Программы» с заменой."
+    subprocess.Popen(["/usr/bin/osascript", "-e",
+                      'display dialog "%s" buttons {"OK"} default button 1 with title "ClipSync" giving up after 30' % text],
+                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
 class Updater:
     """Сам проверяет новую версию, скачивает, сверяет контрольную сумму, ставит и перезапускает ClipSync."""
 
@@ -2098,7 +2191,12 @@ class Updater:
         self._after_restart()
         next_check = time.time() + UPDATE_DELAY
         while True:
-            time.sleep(1)
+            time.sleep(0.5)
+            if QUIT_REQUEST.exists():
+                log.info("quit.request: установщик попросил закрыться")
+                QUIT_REQUEST.unlink(missing_ok=True)
+                self.before_exit()
+                os._exit(0)
             manual = UPDATE_REQUEST.exists()
             if not manual and time.time() < next_check:
                 continue
@@ -2119,6 +2217,7 @@ class Updater:
         """Прошлый запуск закончился установкой — запоминаем, чем она закончилась."""
         try:
             UPDATE_REQUEST.unlink(missing_ok=True)
+            QUIT_REQUEST.unlink(missing_ok=True)
             st = read_update()
             if st.get("installing"):
                 ok = version_tuple(st["tried"]) <= version_tuple(VERSION)
@@ -2179,51 +2278,21 @@ class Updater:
         app = Path(sys.executable).resolve().parents[2]
         if app.suffix != ".app" or str(app).startswith("/Volumes/") or "AppTranslocation" in str(app):
             raise UpdateError("Перетащи ClipSync в «Программы», тогда он сможет обновляться сам")
-        new, old = app.with_name(".ClipSync-new.app"), app.with_name(".ClipSync-old.app")
         mount = folder / "dmg"
         mount.mkdir(exist_ok=True)
         try:
-            for p in (new, old):
-                if p.exists():
-                    shutil.rmtree(p)
-            self._must(["/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
+            must(["/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
                         "-mountpoint", mount, dmg])
             try:
-                self._must(["/usr/bin/ditto", mount / "ClipSync.app", new])
+                old = replace_app(mount / "ClipSync.app", app, same_signer=True)
             finally:
                 run_quiet(["/usr/bin/hdiutil", "detach", "-force", mount])
-            if self._signer(new) != self._signer(app):
-                raise UpdateError("У обновления другая подпись, не ставлю")
-            os.rename(app, old)
-            try:
-                os.rename(new, app)
-            except OSError:
-                os.rename(old, app)
-                raise
-        except (OSError, shutil.Error):
+        except OSError:
             log.exception("нет доступа к папке с программой")
-            shutil.rmtree(new, ignore_errors=True)
             raise UpdateError("macOS не разрешил обновить. Включи ClipSync в «Конфиденциальность и безопасность» → «Управление приложениями»")
-        except UpdateError:
-            shutil.rmtree(new, ignore_errors=True)
-            raise
         self._finish(["/bin/sh", "-c",
                       'while kill -0 "$1" 2>/dev/null; do sleep 0.3; done; sleep 1; rm -rf "$2"; open -n "$3"',
                       "sh", os.getpid(), old, app])
-
-    @staticmethod
-    def _must(cmd):
-        r = run_quiet(cmd)
-        if r.returncode:
-            log.error("%s: %s", cmd[0], (r.stderr or r.stdout).strip())
-            raise OSError("%s завершился с кодом %s" % (cmd[0], r.returncode))
-
-    @staticmethod
-    def _signer(app):
-        """Требование подписи: пока оно то же, macOS не сбрасывает выданные разрешения."""
-        out = run_quiet(["/usr/bin/codesign", "-d", "-r-", app]).stdout
-        line = next((x for x in out.splitlines() if "designated =>" in x), "")
-        return "без постоянной подписи" if "cdhash" in line or not line else line.split("=>", 1)[1].strip()
 
 
 def run_tray(sync, ui, first_run=False):
@@ -2381,6 +2450,8 @@ def main():
         sys.exit(selftest())
 
     setup_logging()
+    if install_from_dmg():
+        return
     if send_ui("show"):
         # ClipSync уже запущен — просто показали окно
         return

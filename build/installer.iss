@@ -24,6 +24,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
+SetupLogging=yes
 
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
@@ -56,17 +57,46 @@ begin
     Exec(App, '', ExtractFileDir(App), SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
-// Закрываем все копии ClipSync (значок, окно, старая версия на Python) и убеждаемся, что они закрылись
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function IsRunning(): Boolean;
 var
   Code: Integer;
 begin
+  Result := Exec(ExpandConstant('{cmd}'), '/C tasklist /FI "IMAGENAME eq ClipSync.exe" /NH | find /I "ClipSync.exe"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+// Закрываем ClipSync: сначала просим его выйти самого (это работает, даже если он запущен от администратора),
+// потом закрываем принудительно и проверяем, что процессов не осталось
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code, I: Integer;
+  Home: String;
+begin
   Result := '';
+  Home := ExpandConstant('{%USERPROFILE}\.clipsync');
+  if IsRunning() and DirExists(Home) then
+  begin
+    SaveStringToFile(Home + '\quit.request', '1', False);
+    for I := 1 to 10 do
+    begin
+      Sleep(400);
+      if not IsRunning() then Break;
+    end;
+  end;
+  for I := 1 to 10 do
+  begin
+    if not IsRunning() then Break;
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ClipSync.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Log('taskkill: ' + IntToStr(Code));
+    Sleep(500);
+  end;
+  DeleteFile(Home + '\quit.request');
+  // старая версия на Python и всё, что запущено из папки программы
   ExtractTemporaryFile('stop.ps1');
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\stop.ps1') +
-    '" -AppDir "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, Code) then
-    Code := 1;
-  if Code <> 0 then
+    '" -AppDir "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Log('stop.ps1: ' + IntToStr(Code));
+  if IsRunning() then
     Result := 'Не получилось закрыть ClipSync. Нажми правой кнопкой на его значок возле часов, выбери «Выход» и запусти установку ещё раз.';
 end;
