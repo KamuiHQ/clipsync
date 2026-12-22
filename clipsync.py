@@ -70,7 +70,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.4"
+VERSION = "1.4.1"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -1201,6 +1201,8 @@ class UIController:
         if MAC and self.nswin is not None:
             from PyObjCTools import AppHelper
             AppHelper.callAfter(self._mac_place)      # ставим до показа, чтобы окно не «прыгало»
+        if WIN:
+            self._win_place(reveal=False)             # тоже до показа: двигаем ещё скрытое окно
         self.window.show()
         if MAC and self.nswin is not None:
             from PyObjCTools import AppHelper
@@ -1289,8 +1291,9 @@ class UIController:
                 log.exception("снимок окна не удался")
         wv.takeSnapshotWithConfiguration_completionHandler_(None, done)
 
-    def _win_place(self):
-        """Windows: ставим окно в физических пикселях экрана — так не мешает масштаб 125/150%."""
+    def _win_place(self, reveal=True):
+        """Windows: ставим окно в физических пикселях экрана — так не мешает масштаб 125/150%.
+        reveal=False — только передвинуть скрытое окно, не показывая и не забирая фокус."""
         try:
             import ctypes
             import ctypes.wintypes as wt
@@ -1323,7 +1326,8 @@ class UIController:
             # типы аргументов обязательны: на 64-битной Windows иначе HWND_TOPMOST (-1) передаётся неверно
             u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
             u.SetWindowPos.restype = wt.BOOL
-            ok = u.SetWindowPos(wt.HWND(hwnd), wt.HWND(-1), int(x), int(y), 0, 0, 0x0001 | 0x0040)
+            flags = 0x0001 | (0x0040 if reveal else 0x0010)   # NOSIZE + SHOWWINDOW либо NOACTIVATE
+            ok = u.SetWindowPos(wt.HWND(hwnd), wt.HWND(-1), int(x), int(y), 0, 0, flags)
             if not getattr(self, "_placed_logged", False):
                 self._placed_logged = True
                 after = wt.RECT()
@@ -2002,6 +2006,11 @@ def main():
         sys.exit(1)
 
     log.info("ClipSync запущен на %s", cfg["name"])
+    if WIN and FROZEN and not first_run and startup_lnk().exists():
+        try:
+            _write_lnk()      # ярлык автозапуска мог остаться от старой версии на Python
+        except Exception:
+            log.exception("не удалось обновить автозапуск")
     sync = Sync(cfg, make_clipboard(), history=History())
     run_tray(sync, UIProcess(), first_run=first_run)
 

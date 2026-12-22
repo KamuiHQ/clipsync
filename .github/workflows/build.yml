@@ -130,7 +130,13 @@ jobs:
             if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
           } else { $iscc = "iscc" }
           if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          $env:CLIPSYNC_VERSION = (Select-String -Path clipsync.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           & $iscc build\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Установка поверх запущенной программы
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./build/install_check.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: ClipSync-Windows

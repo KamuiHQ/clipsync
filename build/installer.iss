@@ -30,6 +30,7 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Files]
 Source: "..\dist\ClipSync\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+Source: "stop.ps1"; Flags: dontcopy
 
 [Icons]
 Name: "{userprograms}\ClipSync"; Filename: "{app}\ClipSync.exe"
@@ -44,12 +45,17 @@ Filename: "taskkill"; Parameters: "/F /IM ClipSync.exe"; Flags: runhidden; RunOn
 Type: files; Name: "{userstartup}\ClipSync.lnk"
 
 [Code]
-// ClipSync работает как два процесса (значок и окно) — закрываем оба перед установкой
+// Закрываем все копии ClipSync (значок, окно, старая версия на Python) и убеждаемся, что они закрылись
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM ClipSync.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Sleep(800);
   Result := '';
+  ExtractTemporaryFile('stop.ps1');
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\stop.ps1') +
+    '" -AppDir "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := 1;
+  if Code <> 0 then
+    Result := 'Не получилось закрыть ClipSync. Нажми правой кнопкой на его значок возле часов, выбери «Выход» и запусти установку ещё раз.';
 end;

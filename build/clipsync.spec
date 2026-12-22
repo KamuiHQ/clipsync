@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(SPECPATH).parent
 MAC = sys.platform == "darwin"
 WIN = sys.platform.startswith("win")
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 hidden = [
     "pystray._darwin" if MAC else "pystray._win32",
