@@ -35,6 +35,8 @@ import uuid
 import zipfile
 from pathlib import Path
 
+from layout_tools import LayoutRuntime, clean_bindings, native_action
+
 MAC = sys.platform == "darwin"
 WIN = sys.platform.startswith("win")
 FROZEN = getattr(sys, "frozen", False)   # True, когда запущено как готовое приложение ClipSync.app / ClipSync.exe
@@ -79,6 +81,7 @@ DEFAULT_SETTINGS = {
     "autostart": True,
     "hotkey": ({"code": "KeyV", "mods": ["shift", "cmd"], "mac": 9, "win": 0x56, "label": "⇧⌘V"} if MAC else
                {"code": "KeyV", "mods": ["ctrl", "shift"], "mac": 9, "win": 0x56, "label": "Ctrl+Shift+V"}),
+    "correct_hotkey": None, "layout_hotkey": None, "layout_sound": False, "layout_indicator": False,
     "position": "cursor",
     "save_text": True, "save_images": True, "save_files": True,
     "max_items": 200,
@@ -145,7 +148,7 @@ def get_settings(cfg):
     s = dict(DEFAULT_SETTINGS)
     s.update((cfg or {}).get("settings") or {})
     s["hotkey"] = normalize_hotkey(s.get("hotkey"))
-    return s
+    return clean_bindings(s, "mac" if MAC else "win")
 
 
 def update_settings(patch):
@@ -1336,6 +1339,7 @@ class UIController:
         self.settings = get_settings(self.cfg)
         self.history.max_items = int(self.settings["max_items"])
         self.recording = False
+        self.layout = LayoutRuntime(lambda: self.settings, "mac" if MAC else "win")
         self.nswin = None
         self.panel = None
 
@@ -1753,28 +1757,13 @@ class UIController:
             return 200, 120
 
     # ---------- горячая клавиша
-    def hotkey_matches_mac(self, keycode, flags):
-        import Quartz
-        if self.recording:
-            return False
-        h = self.settings["hotkey"]
-        masks = {"cmd": Quartz.kCGEventFlagMaskCommand, "shift": Quartz.kCGEventFlagMaskShift,
-                 "alt": Quartz.kCGEventFlagMaskAlternate, "ctrl": Quartz.kCGEventFlagMaskControl}
-        pressed = {m for m, mask in masks.items() if flags & mask}
-        return keycode == h.get("mac") and pressed == set(h["mods"])
-
-    def hotkey_matches_win(self, vk, ctrl, shift, alt, win):
-        if self.recording:
-            return False
-        h = self.settings["hotkey"]
-        pressed = {m for m, on in (("ctrl", ctrl), ("shift", shift), ("alt", alt), ("win", win)) if on}
-        return vk == h.get("win") and pressed == set(h["mods"])
+    def hotkey_action(self, code, pressed):
+        if not self.recording:
+            return native_action(self.settings, "mac" if MAC else "win", code, pressed)
 
     def set_recording(self, on):
         # пока в настройках записываем новое сочетание — старое не перехватываем
         self.recording = bool(on)
-        if not on:
-            self.settings = get_settings(load_config())
         return True
 
     def start_hotkey(self, on_hotkey):
@@ -1782,12 +1771,20 @@ class UIController:
         if MAC:
             import Quartz
 
+            masks = {"cmd": Quartz.kCGEventFlagMaskCommand, "shift": Quartz.kCGEventFlagMaskShift,
+                     "alt": Quartz.kCGEventFlagMaskAlternate, "ctrl": Quartz.kCGEventFlagMaskControl}
             def intercept(event_type, event):
                 if event_type == Quartz.kCGEventKeyDown:
                     code = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
-                    if self.hotkey_matches_mac(code, Quartz.CGEventGetFlags(event)):
+                    flags = Quartz.CGEventGetFlags(event)
+                    action = self.hotkey_action(code, {m for m, mask in masks.items() if flags & mask})
+                    if action == "hotkey":
                         on_hotkey()
-                        return None   # глотаем, чтобы программа под окном его не получила
+                        return None
+                    if action:
+                        if not Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventAutorepeat):
+                            self.layout.fire(action)
+                        return None
                 return event
 
             self.listener = keyboard.Listener(darwin_intercept=intercept)
@@ -1798,11 +1795,22 @@ class UIController:
             def down(vk):
                 return user32.GetAsyncKeyState(vk) & 0x8000
 
+            held = set()  # only explicitly assigned chord keys; never typed text
             def win_filter(msg, data):
-                if msg in (0x0100, 0x0104):   # WM_KEYDOWN / WM_SYSKEYDOWN
-                    if self.hotkey_matches_win(data.vkCode, down(0x11), down(0x10), down(0x12),
-                                               down(0x5B) or down(0x5C)):
+                vk = data.vkCode
+                if msg in (0x0101, 0x0105):
+                    held.discard(vk)
+                elif msg in (0x0100, 0x0104):
+                    pressed = {m for m, on in (("ctrl", down(0x11)), ("shift", down(0x10)),
+                               ("alt", down(0x12)), ("win", down(0x5B) or down(0x5C))) if on}
+                    action = self.hotkey_action(vk, pressed)
+                    if action == "hotkey":
                         on_hotkey()
+                        self.listener.suppress_event()
+                    elif action:
+                        if vk not in held:
+                            held.add(vk)
+                            self.layout.fire(action)
                         self.listener.suppress_event()
                 return True
 
@@ -2075,8 +2083,22 @@ GREY = (150, 150, 150, 255)
 ORANGE = (240, 150, 40, 255)
 
 
-def make_icon(color):
+def make_icon(color, badge=None):
     from PIL import Image, ImageDraw
+    if badge in ("RU", "EN"):
+        # Pixel-hint letters at actual 16px tray size, independent of installed fonts.
+        glyphs = {"R": (30,17,17,30,20,18,17), "U": (17,17,17,17,17,17,14),
+                  "E": (31,16,16,30,16,16,31), "N": (17,25,25,21,19,19,17)}
+        tiny = Image.new("RGBA", (16, 16))
+        pen = ImageDraw.Draw(tiny)
+        pen.rounded_rectangle((0, 0, 15, 15), radius=3, fill="#24272d", outline="#a7acb3")
+        for i, ch in enumerate(badge):
+            for y, bits in enumerate(glyphs[ch]):
+                for x in range(5):
+                    if bits & (16 >> x):
+                        pen.point((2 + 7*i + x, 3 + y), fill="white")
+        pen.rectangle((3, 12, 12, 13), fill=color)
+        return tiny.resize((64, 64), Image.Resampling.NEAREST)
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.rounded_rectangle([10, 10, 54, 60], radius=8, fill=color)
@@ -2377,9 +2399,18 @@ def run_tray(sync, ui, first_run=False):
     )
     icon = pystray.Icon("ClipSync", make_icon(GREY), "ClipSync", menu)
 
+    layout = LayoutRuntime(lambda: sync.settings, "mac" if MAC else "win")
+    badge = None
+    drawn = None
+    def paint():
+        nonlocal drawn
+        state = color(), badge
+        if state != drawn:
+            icon.icon = make_icon(*state)
+            drawn = state
     def refresh():
         def do():
-            icon.icon = make_icon(color())
+            paint()
             icon.title = "ClipSync — " + sync.status_text()
             icon.update_menu()
         if MAC:
@@ -2390,8 +2421,26 @@ def run_tray(sync, ui, first_run=False):
 
     sync.on_status = refresh
 
+    def track_layout():
+        nonlocal badge
+        new = layout.tick()
+        if new != badge:
+            badge = new
+            paint()
+        return .35 if (sync.settings.get("layout_indicator") or sync.settings.get("layout_sound")) else 1.5
+
     def on_ready(ic):
         ic.visible = True
+        if MAC:
+            from PyObjCTools.AppHelper import callAfter, callLater
+            def timer():
+                callLater(track_layout(), timer)
+            callAfter(timer)
+        else:
+            def timer():
+                while True:
+                    time.sleep(track_layout())
+            threading.Thread(target=timer, daemon=True).start()
         sync.start()
         ui.start()
         ScreenshotWatcher(sync).start()
