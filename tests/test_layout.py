@@ -126,7 +126,7 @@ class Features(unittest.TestCase):
         from layout_windows import Windows, AutomationEdit
         d = Mock()
         d.focus.return_value = (1, 2, 3)
-        for klass in ("MozillaWindowClass", "Chrome_WidgetWin_1", "QtWindow"):
+        for klass in ("MozillaWindowClass", "Chrome_WidgetWin_1", "QtWindow", "WebViewHost", "UnknownEditor"):
             d.name.side_effect = lambda h, b, n: setattr(b, "value", klass) or len(klass)
             self.assertIsInstance(Windows.capture(d), AutomationEdit)
         d.send.assert_not_called()
@@ -156,12 +156,15 @@ class Features(unittest.TestCase):
         r.GetText.assert_not_called()
 
     def test_uia_replacement(self):
-        from layout_windows import AutomationEdit
+        from layout_windows import Windows
         import ctypes
 
         class Span:
             def __init__(self, a, b):
                 self.p = [a, b]
+
+            def GetAttributeValue(self, key):
+                return False
 
             def Clone(self):
                 return Span(*self.p)
@@ -187,7 +190,19 @@ class Features(unittest.TestCase):
                 field.select((self.p[0], self.p[1] - self.p[0]))
 
         def connect():
-            e.element, e.start, e.end, e.char = object(), 0, 1, 0
+            e.start, e.end, e.char = 0, 1, 0
+            e.api, e.types, e.pattern, e.element, e.provider = [Mock() for _ in range(5)]
+            e.walker, e.value_pattern = Mock(), object()
+            e.element.Equals.return_value = True
+            info = e.element.Current
+            info.IsEnabled, info.HasKeyboardFocus, info.IsPassword = True, True, False
+            info.ControlType = getattr(e.types, kind)
+            info.ProcessId, info.NativeWindowHandle = pid, 0
+            host = e.walker.GetParent.return_value.Current
+            host.NativeWindowHandle, host.ProcessId = 10, 30
+            e.element.GetCurrentPropertyValue.return_value = False
+            e.element.GetCurrentPattern.return_value.Current.IsReadOnly = False
+            e.provider.GetSelection.side_effect = lambda: [Span(field.span[0], sum(field.span))]
 
         def send(count, events, size):
             self.assertEqual([event.payload.key.flags for event in events], [4,6]*(count//2))
@@ -200,18 +215,171 @@ class Features(unittest.TestCase):
             ("до ghbdtn ", None, "до привет "),
             ("Руддщ", None, "Hello"),
         ]:
-            field = Text(src, span)
-            e = AutomationEdit(Mock(), (1, 2, 3))
-            e.connect, e.guard = connect, Mock()
-            e.current = lambda: Span(field.span[0], sum(field.span))
-            with patch.object(ctypes, "WinDLL", create=True) as dll:
-                dll.return_value.GetAsyncKeyState.side_effect = [0x8000] + [0]*20
-                dll.return_value.SendInput.side_effect = send
-                self.assertTrue(correction(e))
-            self.assertEqual(field.text, out)
-            self.assertEqual(field.writes, 1)
-            if span is None:
-                self.assertEqual(field.span, (len(out), 0))
+            for klass, kind, pid in [
+                ("MozillaWindowClass", "Edit", 40),
+                ("Chrome_WidgetWin_1", "Document", 41),
+                ("QtWindow", "Edit", 30),
+                ("WebViewHost", "Custom", 42),
+                ("UnknownEditor", "ComboBox", 30),
+            ]:
+                with self.subTest(window=klass, kind=kind, selected=bool(span)):
+                    field = Text(src, span)
+                    d = Mock()
+                    d.focus.return_value = (10, 20, 30, 30)
+                    d.name.side_effect = lambda h, buf, n: setattr(buf, "value", klass) or len(klass)
+                    e = Windows.capture(d)
+                    e.connect = connect
+                    with patch.object(ctypes, "WinDLL", create=True) as dll:
+                        dll.return_value.GetAsyncKeyState.side_effect = [0x8000] + [0]*20
+                        dll.return_value.SendInput.side_effect = send
+                        self.assertTrue(correction(e))
+                    self.assertEqual(field.text, out)
+                    self.assertEqual(field.writes, 1)
+                    if span is None:
+                        self.assertEqual(field.span, (len(out), 0))
+
+    def test_content_process_requires_actual_window(self):
+        from layout_windows import AutomationEdit
+        d = Mock()
+        d.name.side_effect = AssertionError("No app-specific class checks")
+        e = AutomationEdit(d, (10, 20, 30))
+        e.element, e.walker = Mock(), Mock()
+        parent = Mock()
+        e.walker.GetParent.side_effect = lambda node: parent if node is e.element else None
+        parent.Current.NativeWindowHandle = 10
+        parent.Current.ProcessId = 30
+        self.assertTrue(e.belongs_to_window(99))
+        parent.Current.NativeWindowHandle = 11
+        self.assertFalse(e.belongs_to_window(99))
+        parent.Current.NativeWindowHandle = 10
+        parent.Current.ProcessId = 31
+        self.assertFalse(e.belongs_to_window(99))
+
+    def test_missing_range_attribute_checks_field(self):
+        from layout_windows import AutomationEdit
+        e = AutomationEdit(Mock(), (10, 20, 30))
+        e.guard, e.provider, e.api, e.pattern, e.element = [Mock() for _ in range(5)]
+        e.value_pattern = object()
+        span = Mock()
+        e.provider.GetSelection.return_value = [span]
+        span.GetAttributeValue.return_value = e.api.NotSupported
+        flags = e.element.GetCurrentPattern.return_value.Current
+        flags.IsReadOnly = False
+        self.assertIs(e.current(), span)
+        flags.IsReadOnly = True
+        with self.assertRaises(Unavailable):
+            e.current()
+        flags.IsReadOnly = False
+        for value in [True, None, object()]:
+            span.GetAttributeValue.return_value = value
+            with self.assertRaises(Unavailable):
+                e.current()
+        span.GetText.assert_not_called()
+
+    def test_hosted_window_focus(self):
+        from layout_windows import Windows
+        d = Mock()
+        d.foreground.return_value = 10
+        def thread(hwnd, ref):
+            ref._obj.value = 30 if hwnd == 10 else 40
+            return 5
+        d.thread.side_effect = thread
+        d.gui.side_effect = lambda tid, g: setattr(g._obj, "focus", 20) or True
+        d.child.return_value = True
+        self.assertEqual(Windows.focus(d), (10, 20, 30, 40))
+        d.child.assert_called_with(10, 20)
+        d.child.return_value = False
+        with self.assertRaises(Unavailable):
+            Windows.focus(d)
+        d.child.return_value = True
+        d.foreground.side_effect = [10, 11]
+        with self.assertRaises(Unavailable):
+            Windows.focus(d)
+
+    def test_hosted_editor_and_protected_controls(self):
+        from layout_windows import AutomationEdit
+        target = (10, 20, 30, 40)
+        d = Mock()
+        d.focus.return_value = target
+        e = AutomationEdit(d, target)
+        e.api, e.types, e.element, e.walker, e.provider, e.pattern = [Mock() for _ in range(6)]
+        e.value_pattern = object()
+        e.element.Equals.return_value = True
+        e.walker.GetParent.return_value = None
+        info = e.element.Current
+        info.HasKeyboardFocus = info.IsEnabled = True
+        info.IsPassword = False
+        info.NativeWindowHandle, info.ProcessId = 20, 40
+        e.provider.GetSelection.return_value = [Mock()]
+        span = e.provider.GetSelection.return_value[0]
+        span.GetAttributeValue.return_value = False
+        flags = e.element.GetCurrentPattern.return_value.Current
+        flags.IsReadOnly = False
+        e.element.GetCurrentPropertyValue.return_value = False
+        for kind in (e.types.Edit, e.types.Document, e.types.Custom, e.types.ComboBox):
+            info.ControlType = kind
+            self.assertIs(e.current(), span)
+            for key, bad in [("IsPassword", True), ("HasKeyboardFocus", False),
+                             ("IsEnabled", False), ("NativeWindowHandle", 21),
+                             ("ProcessId", 41)]:
+                good = getattr(info, key)
+                setattr(info, key, bad)
+                with self.assertRaises(Unavailable):
+                    e.current()
+                setattr(info, key, good)
+        for kind in (e.types.ComboBox, e.types.Custom):
+            info.ControlType = kind
+            for protected, readonly in [(True, False), (None, False), (False, True)]:
+                e.element.GetCurrentPropertyValue.return_value = protected
+                flags.IsReadOnly = readonly
+                with self.assertRaises(Unavailable):
+                    e.current()
+        info.ControlType = e.types.Button
+        with self.assertRaises(Unavailable):
+            e.current()
+        span.GetText.assert_not_called()
+
+    def test_windows_single_key_actions(self):
+        from layout_tools import ModifierTap, clean_bindings, native_action
+        for action in ("correct_hotkey", "layout_hotkey"):
+            for mod in ("ctrl", "shift"):
+                h = dict(code="Modifiers", win=-1, mac=-1, mods=[mod])
+                settings = clean_bindings({action: h}, "win")
+                tap = ModifierTap()
+                self.assertIsNone(tap.change(1, mod, True))
+                self.assertEqual(native_action(settings, "win", -1, tap.change(1, mod, False)), action)
+                tap.change(1, mod, True)
+                tap.cancel()
+                self.assertIsNone(tap.change(1, mod, False))
+        self.assertFalse(allowed_chord(h, "mac"))
+        for i in range(1, 12):
+            self.assertTrue(allowed_chord(dict(code=f"F{i}", mods=[], win=111+i), "win"))
+
+    def test_win_ctrl_yo_physical_key(self):
+        from types import SimpleNamespace
+        from layout_tools import ModifierTap
+        import ctypes
+        controller = app.UIController.__new__(app.UIController)
+        controller.tap = ModifierTap()
+        controller.recording = False
+        controller.settings = {"correct_hotkey": dict(code="Backquote", mods=["ctrl"], win=192, mac=50)}
+        controller.layout = Mock()
+        keyboard = Mock()
+        with (patch.object(app, "MAC", False),
+              patch.dict(sys.modules, {"pynput": SimpleNamespace(keyboard=keyboard)}),
+              patch.object(ctypes, "windll", create=True) as dll):
+            dll.user32.GetAsyncKeyState.side_effect = lambda vk: 0x8000 if vk == 17 else 0
+            controller.start_hotkey(Mock())
+            callback = keyboard.Listener.call_args.kwargs["win32_event_filter"]
+            for vk in [192, 222]:
+                key = SimpleNamespace(vkCode=vk, scanCode=0x29)
+                callback(0x100, key)
+                callback(0x100, key)
+                callback(0x101, key)
+            self.assertEqual(controller.layout.fire.call_count, 2)
+            controller.layout.fire.assert_called_with("correct_hotkey")
+            callback(0x100, SimpleNamespace(vkCode=222, scanCode=0x28))
+            self.assertEqual(controller.layout.fire.call_count, 2)
 
     def test_message(self):
         self.assertEqual(

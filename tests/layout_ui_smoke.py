@@ -57,7 +57,7 @@ def run(page, os_name):
         for binding, combo, label in [
             ("correct", "Control", "⌃" if os_name=="mac" else "Ctrl"),
             ("layout", "Meta+Shift" if os_name=="mac" else "Control+Shift", "⇧⌘" if os_name=="mac" else "Ctrl+Shift"),
-            ("correct", "Control+Backquote", "⌃`" if os_name=="mac" else "Ctrl+`"),
+            ("correct", "Control+Backquote", "⌃`" if os_name=="mac" else "Ctrl+Ё"),
         ]:
             page.locator("#"+binding+"Key").click()
             page.keyboard.press(combo)
@@ -65,6 +65,17 @@ def run(page, os_name):
             page.wait_for_timeout(150)
             assert ctl.settings[binding+"_hotkey"]["label"]==label
             page.locator("[data-unbind="+binding+"_hotkey]").click()
+            page.wait_for_timeout(100)
+        if os_name == "win":
+            for mod in ("ctrl", "shift"):
+                page.locator(f"[data-single={mod}]").click()
+                page.wait_for_timeout(150)
+                assert ctl.settings["correct_hotkey"]["mods"] == [mod]
+            page.locator("#ctrlYo").click()
+            page.wait_for_function("document.getElementById('correctKey').textContent === 'Ctrl+Ё'")
+            page.wait_for_timeout(150)
+            assert ctl.settings["correct_hotkey"]["win"] == 192
+            page.locator("[data-unbind=correct_hotkey]").click()
             page.wait_for_timeout(100)
         for key in ("layout_sound", "layout_indicator"):
             page.locator("label.switch:has(input[data-k=" + key + "])").click()

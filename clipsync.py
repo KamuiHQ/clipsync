@@ -75,7 +75,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -1372,7 +1372,7 @@ class UIController:
             "solid": WIN,
             "items": self.items_json(),
             "settings": self.settings,
-            "status": dict(read_status(), access=access_ok(), update=read_update().get("text", "")),
+            "status": dict(read_status(), access=access_ok(), correction=self.layout.result, update=read_update().get("text", "")),
             "info": {"code": self.cfg.get("code", ""), "name": self.cfg.get("name", ""), "version": VERSION},
         }
 
@@ -1844,7 +1844,10 @@ class UIController:
                 elif msg in (0x0100, 0x0104):
                     pressed = {m for m, on in (("ctrl", down(0x11)), ("shift", down(0x10)),
                                ("alt", down(0x12)), ("win", down(0x5B) or down(0x5C))) if on}
+                    # Physical key left of 1, including layouts reporting a different VK.
                     action = self.hotkey_action(vk, pressed)
+                    if not action and pressed == {"ctrl"} and data.scanCode == 0x29:
+                        action = self.hotkey_action(0xC0, pressed)
                     if action == "hotkey":
                         on_hotkey()
                         self.listener.suppress_event()
@@ -1895,7 +1898,7 @@ class WebApi:
         return self._ctl.items_json()
 
     def get_status(self):
-        return dict(read_status(), access=access_ok(), update=read_update().get("text", ""))
+        return dict(read_status(), access=access_ok(), correction=self._ctl.layout.result, update=read_update().get("text", ""))
 
     def open_access(self):
         open_access_settings()

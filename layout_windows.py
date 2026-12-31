@@ -26,6 +26,7 @@ class Windows:
 
         self.foreground = f("GetForegroundWindow", w.HWND)
         self.thread = f("GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
+        self.child = f("IsChild", w.BOOL, w.HWND, w.HWND)
         self.gui = f("GetGUIThreadInfo", w.BOOL, w.DWORD, c.POINTER(GUI))
         self.unicode = f("IsWindowUnicode", w.BOOL, w.HWND)
         self.name = f("GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
@@ -59,9 +60,12 @@ class Windows:
         ):
             raise Unavailable()
         fp = w.DWORD()
-        if not self.thread(g.focus, c.byref(fp)) or fp.value != pid.value:
+        if (not self.thread(g.focus, c.byref(fp)) or fp.value in (0, os.getpid())
+                or (g.focus != h and not self.child(h, g.focus))
+                or self.foreground() != h):
             raise Unavailable()
-        return h, g.focus, pid.value
+        # Retain both PIDs so changing a hosted editor invalidates the target.
+        return h, g.focus, pid.value, fp.value
 
     def capture(self):
         target = self.focus()
@@ -204,6 +208,7 @@ class AutomationEdit:
     def __init__(self, driver, target):
         self.d, self.target = driver, target
         self.element = None
+        self.stage = "Не удалось подключить Windows UI Automation"
 
     def close(self):
         self.element = None
@@ -213,38 +218,79 @@ class AutomationEdit:
         import clr
         clr.AddReference("UIAutomationTypes")
         clr.AddReference("UIAutomationClient")
-        from System.Windows.Automation import AutomationElement, ControlType, TextPattern
+        from System.Windows.Automation import (
+            AutomationElement, ControlType, TextPattern, TreeWalker, ValuePattern
+        )
         from System.Windows.Automation.Text import TextPatternRangeEndpoint, TextUnit
 
         self.api, self.types, self.pattern = AutomationElement, ControlType, TextPattern
         self.start, self.end = TextPatternRangeEndpoint.Start, TextPatternRangeEndpoint.End
         self.char = TextUnit.Character
+        self.walker, self.value_pattern = TreeWalker.RawViewWalker, ValuePattern.Pattern
+        self.stage = "Не найдено поле с фокусом"
         self.element = self.api.FocusedElement
         self.guard()
+        self.stage = "Поле не предоставляет доступ к тексту"
         self.provider = self.element.GetCurrentPattern(self.pattern.Pattern)
 
+    def belongs_to_window(self, pid):
+        if pid in (0, os.getpid()):
+            return False
+        if pid == self.target[2] == self.target[-1]:
+            return True
+        # A hosted editor can belong to a separate process. The focused child
+        # HWND was checked by IsChild. Otherwise require the host in the UIA tree.
+        node = self.element
+        for _ in range(48):
+            if node is None:
+                break
+            info = node.Current
+            hwnd = info.NativeWindowHandle
+            if ((hwnd == self.target[0] and info.ProcessId == self.target[2])
+                    or (hwnd == self.target[1] and info.ProcessId == self.target[-1])):
+                return True
+            node = self.walker.GetParent(node)
+        return False
+
     def guard(self):
+        self.stage = "Фокус изменился или поле защищено"
         if (self.d.focus() != self.target or self.element is None
                 or not self.element.Equals(self.api.FocusedElement)):
             raise Unavailable()
         info = self.element.Current
-        if (info.ProcessId != self.target[2] or not info.HasKeyboardFocus
-                or info.IsPassword or not info.IsEnabled
-                or info.ControlType not in (self.types.Edit, self.types.Document)):
+        if (not info.HasKeyboardFocus or info.IsPassword or not info.IsEnabled
+                or not self.belongs_to_window(info.ProcessId)):
             raise Unavailable()
+        if info.ControlType not in (self.types.Edit, self.types.Document):
+            self.stage = "Элемент не подтверждён как текстовое поле"
+            if info.ControlType not in (self.types.Custom, self.types.ComboBox):
+                raise Unavailable()
+            # Nonstandard controls must explicitly expose an unprotected,
+            # writable value as well as the TextPattern checked in connect().
+            password = self.element.GetCurrentPropertyValue(self.api.IsPasswordProperty, True)
+            if password != False or self.element.GetCurrentPattern(self.value_pattern).Current.IsReadOnly != False:
+                raise Unavailable()
 
     def current(self):
         self.guard()
+        self.stage = "Поле не вернуло выделение или курсор"
         spans = self.provider.GetSelection()
         if len(spans) != 1:
             raise Unavailable()
         span = spans[0]
-        if span.GetAttributeValue(self.pattern.IsReadOnlyAttribute) != False:
+        self.stage = "Не подтверждено право редактирования"
+        readonly = span.GetAttributeValue(self.pattern.IsReadOnlyAttribute)
+        if readonly == self.api.NotSupported:
+            # Check the field's writable flag only. Never request the whole value.
+            readonly = self.element.GetCurrentPattern(self.value_pattern).Current.IsReadOnly
+        if readonly != False:
             raise Unavailable()
+        self.stage = "Не удалось прочитать диапазон текста"
         return span
 
     def check(self):
         if not self.current().Compare(self.live):
+            self.stage = "Выделение или курсор изменились"
             raise Unavailable()
 
     def bind(self):
@@ -259,7 +305,7 @@ class AutomationEdit:
                 raise Unavailable()
             tail = self.live.Clone()
             if tail.MoveEndpointByUnit(self.end, self.char, 1):
-                self.after = tail.GetText(2)
+                self.after = tail.GetText(2).replace("\r\n", "\n")
                 if units(self.after) != 1:
                     raise Unavailable()
             self.old = (units(prefix), 0)
@@ -288,7 +334,7 @@ class AutomationEdit:
         if self.after and not self.old[1]:
             tail = self.anchor.Clone()
             tail.MoveEndpointByRange(self.start, self.anchor, self.end)
-            if not tail.MoveEndpointByUnit(self.end, self.char, 1) or tail.GetText(2) != self.after:
+            if not tail.MoveEndpointByUnit(self.end, self.char, 1) or tail.GetText(2).replace("\r\n", "\n") != self.after:
                 raise Unavailable()
         data = (self.prefix + self.after).encode("utf-16-le")
         return data[2*start:2*(start+length)].decode("utf-16-le")
@@ -307,6 +353,7 @@ class AutomationEdit:
                     or r.GetText(LIMIT + 1) != value):
                 raise Unavailable()
         self.check()
+        self.stage = "Не удалось выделить слово"
         r.Select()
         self.live, self.pos = r, span
         self.check()
@@ -330,12 +377,14 @@ class AutomationEdit:
                 or active.GetText(LIMIT + 1) != original):
             raise Unavailable()
         self.check()
+        self.stage = "Windows не приняла ввод"
         if user.SendInput(len(events), events, c.sizeof(Input)) != len(events):
             raise Unavailable()
         # Never retry input. Confirm the result before playing the success sound.
         for _ in range(20):
             time.sleep(.01)
             caret = self.current()
+            self.stage = "Поле не подтвердило замену"
             if caret.CompareEndpoints(self.start, caret, self.end) != 0:
                 continue
             result = caret.Clone()

@@ -139,6 +139,8 @@ def allowed_chord(h, platform):
         return False
     mods, code = set(h["mods"]), h.get("code")
     if code == "Modifiers":
+        if platform == "win" and mods == {"shift"}:
+            return h.get("win") == -1
         allowed = {"ctrl", "shift", "alt", "cmd"} if platform == "mac" else {"ctrl", "shift", "alt"}
         return bool(mods) and mods <= allowed and mods not in ({"alt"}, {"shift"}, {"ctrl", "alt"}) and h.get(platform) == -1
     if (
@@ -194,6 +196,7 @@ class LayoutRuntime:
     def __init__(self, settings, platform):
         self.settings, self.platform = settings, platform
         self.driver = self.last = None
+        self.result = ""
         self.lock = threading.Lock()
 
     def backend(self):
@@ -214,6 +217,8 @@ class LayoutRuntime:
         if not self.lock.acquire(False):
             return
         try:
+            if key == "correct_hotkey":
+                self.result = "Не удалось получить активное поле"
             d = self.backend()
             if key == "layout_hotkey":
                 if self.platform == "win":
@@ -255,9 +260,11 @@ class LayoutRuntime:
                             def feedback(name):
                                 if self.settings().get("layout_sound"):
                                     d.play(name)
-                            correction(editor, yo, feedback)
+                            ok = correction(editor, yo, feedback)
+                            self.result = "Текст исправлен" if ok else "Нет подходящего слова или выделения"
                     except Exception:
-                        pass  # native exceptions can contain private text; never log them
+                        # Only fixed messages. Never render native exception details.
+                        self.result = getattr(editor, "stage", "Поле недоступно или защищено")
                     finally:
                         try:
                             editor.close()
