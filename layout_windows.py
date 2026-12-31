@@ -1,9 +1,10 @@
-"""Targeted, system-marshalled messages for foreground Unicode Edit/RichEdit only."""
+"""Foreground editing via Win32 controls or Windows UI Automation."""
 
 import ctypes as c
 from ctypes import wintypes as w
 import os
-from layout_tools import LIMIT, Unavailable, sound_file
+import time
+from layout_tools import LIMIT, LOOKBACK, Unavailable, sound_file, units
 
 
 class GUI(c.Structure):
@@ -58,12 +59,18 @@ class Windows:
         ):
             raise Unavailable()
         fp = w.DWORD()
-        if self.thread(g.focus, c.byref(fp)) != tid or fp.value != pid.value:
+        if not self.thread(g.focus, c.byref(fp)) or fp.value != pid.value:
             raise Unavailable()
         return h, g.focus, pid.value
 
     def capture(self):
-        e = Edit(self, self.focus())
+        target = self.focus()
+        name = c.create_unicode_buffer(128)
+        if not self.name(target[1], name, len(name)):
+            raise Unavailable()
+        if name.value.lower() not in NATIVE:
+            return AutomationEdit(self, target)
+        e = Edit(self, target)
         e.guard()
         e.initial = e.range()
         return e
@@ -103,6 +110,9 @@ class Windows:
         )
 
 
+NATIVE = {"edit", "richedit20w", "richedit50w", "richeditd2dpt"}
+
+
 class Edit:
     def __init__(self, d, target):
         self.d, self.target, self.h, self.initial = d, target, target[1], None
@@ -121,12 +131,7 @@ class Edit:
         if d.focus() != self.target or not d.unicode(self.h) or not d.enabled(self.h):
             raise Unavailable()
         name = c.create_unicode_buffer(64)
-        if not d.name(self.h, name, 64) or name.value.lower() not in (
-            "edit",
-            "richedit20w",
-            "richedit50w",
-            "richeditd2dpt",
-        ):
+        if not d.name(self.h, name, 64) or name.value.lower() not in NATIVE:
             raise Unavailable()
         style = d.style(self.h, -16)
         if (
@@ -191,3 +196,183 @@ class Edit:
         self.msg(
             0xC2, 1, c.addressof(b)
         )  # undoable EM_REPLACESEL only on bound control
+
+
+class AutomationEdit:
+    """One UIA selection or a bounded window around a caret. Worker thread only."""
+
+    def __init__(self, driver, target):
+        self.d, self.target = driver, target
+        self.element = None
+
+    def close(self):
+        self.element = None
+
+    def connect(self):
+        # pywebview on Windows already hosts pythonnet.
+        import clr
+        clr.AddReference("UIAutomationTypes")
+        clr.AddReference("UIAutomationClient")
+        from System.Windows.Automation import AutomationElement, ControlType, TextPattern
+        from System.Windows.Automation.Text import TextPatternRangeEndpoint, TextUnit
+
+        self.api, self.types, self.pattern = AutomationElement, ControlType, TextPattern
+        self.start, self.end = TextPatternRangeEndpoint.Start, TextPatternRangeEndpoint.End
+        self.char = TextUnit.Character
+        self.element = self.api.FocusedElement
+        self.guard()
+        self.provider = self.element.GetCurrentPattern(self.pattern.Pattern)
+
+    def guard(self):
+        if (self.d.focus() != self.target or self.element is None
+                or not self.element.Equals(self.api.FocusedElement)):
+            raise Unavailable()
+        info = self.element.Current
+        if (info.ProcessId != self.target[2] or not info.HasKeyboardFocus
+                or info.IsPassword or not info.IsEnabled
+                or info.ControlType not in (self.types.Edit, self.types.Document)):
+            raise Unavailable()
+
+    def current(self):
+        self.guard()
+        spans = self.provider.GetSelection()
+        if len(spans) != 1:
+            raise Unavailable()
+        span = spans[0]
+        if span.GetAttributeValue(self.pattern.IsReadOnlyAttribute) != False:
+            raise Unavailable()
+        return span
+
+    def check(self):
+        if not self.current().Compare(self.live):
+            raise Unavailable()
+
+    def bind(self):
+        self.connect()
+        self.live = self.current().Clone()
+        self.anchor = self.live.Clone()
+        self.after = ""
+        if self.live.CompareEndpoints(self.start, self.live, self.end) == 0:
+            self.anchor.MoveEndpointByUnit(self.start, self.char, -(LOOKBACK + 1))
+            prefix = self.anchor.GetText(LOOKBACK + 2)
+            if not prefix or units(prefix) > LOOKBACK + 1:
+                raise Unavailable()
+            tail = self.live.Clone()
+            if tail.MoveEndpointByUnit(self.end, self.char, 1):
+                self.after = tail.GetText(2)
+                if units(self.after) != 1:
+                    raise Unavailable()
+            self.old = (units(prefix), 0)
+        else:
+            prefix = self.live.GetText(LIMIT + 1)
+            if not prefix or units(prefix) > LIMIT:
+                raise Unavailable()
+            self.old = (0, units(prefix))
+        self.prefix = prefix
+        self.pos = self.old
+        self.check()
+
+    def selection(self):
+        if self.element is None:
+            self.bind()
+        self.check()
+        return self.pos
+
+    def size(self):
+        return units(self.prefix + self.after)
+
+    def read(self, start, length):
+        self.check()
+        if self.anchor.GetText(LIMIT + 1) != self.prefix:
+            raise Unavailable()
+        if self.after and not self.old[1]:
+            tail = self.anchor.Clone()
+            tail.MoveEndpointByRange(self.start, self.anchor, self.end)
+            if not tail.MoveEndpointByUnit(self.end, self.char, 1) or tail.GetText(2) != self.after:
+                raise Unavailable()
+        data = (self.prefix + self.after).encode("utf-16-le")
+        return data[2*start:2*(start+length)].decode("utf-16-le")
+
+    def select(self, span):
+        self.check()
+        r = self.anchor.Clone()
+        r.MoveEndpointByRange(self.start, r, self.end)
+        if span != self.old:
+            value = self.read(*span)
+            back = self.old[0] - span[0]
+            skip = back - span[1]
+            if (back <= 0 or skip < 0
+                    or r.MoveEndpointByUnit(self.start, self.char, -back) != -back
+                    or (skip and r.MoveEndpointByUnit(self.end, self.char, -skip) != -skip)
+                    or r.GetText(LIMIT + 1) != value):
+                raise Unavailable()
+        self.check()
+        r.Select()
+        self.live, self.pos = r, span
+        self.check()
+
+    def replace(self, expected, value):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise Unavailable()  # never send Tab, Return or other control keys
+        original = self.read(*expected)
+        events = unicode_events(value)
+        user = c.WinDLL("user32", use_last_error=True)
+        # A chord with an ordinary key can fire while Ctrl is still down.
+        for _ in range(80):
+            self.check()
+            if not any(user.GetAsyncKeyState(k) & 0x8000 for k in (16, 17, 18, 91, 92)):
+                break
+            time.sleep(.01)
+        else:
+            raise Unavailable()
+        active = self.current()
+        if (self.pos != expected or not active.Compare(self.live)
+                or active.GetText(LIMIT + 1) != original):
+            raise Unavailable()
+        self.check()
+        if user.SendInput(len(events), events, c.sizeof(Input)) != len(events):
+            raise Unavailable()
+        # Never retry input. Confirm the result before playing the success sound.
+        for _ in range(20):
+            time.sleep(.01)
+            caret = self.current()
+            if caret.CompareEndpoints(self.start, caret, self.end) != 0:
+                continue
+            result = caret.Clone()
+            result.MoveEndpointByUnit(self.start, self.char, -len(value))
+            if result.GetText(LIMIT + 1) == value:
+                self.live, self.pos = caret, (sum(expected), 0)
+                skip = self.old[0] - sum(expected)
+                if skip > 0:
+                    suffix = caret.Clone()
+                    suffix.MoveEndpointByUnit(self.end, self.char, skip)
+                    if suffix.GetText(LOOKBACK + 1) == self.prefix[-skip:]:
+                        self.anchor = suffix
+                    else:
+                        raise Unavailable()
+                return
+        raise Unavailable()
+
+
+class Keyboard(c.Structure):
+    _fields_ = [("vk", w.WORD), ("scan", w.WORD), ("flags", w.DWORD),
+                ("time", w.DWORD), ("extra", c.c_size_t)]
+
+
+class Payload(c.Union):
+    _fields_ = [("key", Keyboard), ("mouse_padding", c.c_byte * (32 if c.sizeof(c.c_void_p) == 8 else 24))]
+
+
+class Input(c.Structure):
+    _fields_ = [("kind", w.DWORD), ("payload", Payload)]
+
+
+def unicode_events(value):
+    data = value.encode("utf-16-le")
+    events = (Input * len(data))()
+    for i in range(0, len(data), 2):
+        code = int.from_bytes(data[i:i+2], "little")
+        for j in (0, 1):
+            events[i+j].kind = 1
+            events[i+j].payload.key = Keyboard(0, code, 4 | (j * 2), 0, 0)
+    return events

@@ -51,6 +51,168 @@ class Text:
 
 
 class Features(unittest.TestCase):
+    def test_mac_selection_needs_no_range_write_or_parameterized_read(self):
+        d = Mock()
+        d.secure.return_value = False
+        d.pid.side_effect = lambda o, p: setattr(p._obj, "value", 123) or 0
+        d.foreground_id.return_value = 123
+        d.equal.return_value = True
+        d.owned.side_effect = nullcontext
+        d.get.side_effect = lambda o, n, **kw: {
+            "AXFocusedUIElement": 1, "AXRole": "AXTextField",
+            "AXSelectedText": "ghbdtn vbh",
+        }.get(n)
+        d.text.side_effect = lambda v, n: v
+        d.names = {"AXSelectedText": "text", "AXSelectedTextRange": "range"}
+        d.writable.side_effect = lambda o, key, b: setattr(b._obj, "value", int(key == "text")) or 0
+        d.string.side_effect = lambda s: s
+        d.write.return_value = 0
+        e = Editor(d, 1, 2, Mock())
+        e.range = Mock(return_value=(4, 10))
+        self.assertTrue(correction(e))
+        d.param.assert_not_called()
+        d.write.assert_called_once_with(1, "text", "привет мир")
+        with self.assertRaises(Unavailable):
+            e.select((1, 2))
+
+    def test_mac_last_word_keeps_range_reads(self):
+        field = Text("до ghbdtn ")
+        d = Mock()
+        d.names = {"AXStringForRange": "read", "AXSelectedTextRange": "move", "AXSelectedText": "write"}
+        d.owned.side_effect = nullcontext
+        d.pack.side_effect = lambda kind, ref: (ref._obj.location, ref._obj.length)
+        d.string.side_effect = lambda s: s
+        def read(o, key, span, out):
+            out._obj.value = 1
+            d.text.return_value = field.read(*span)
+            return 0
+        def write(o, key, value):
+            if key == "move":
+                field.select(value)
+            else:
+                field.replace(field.span, value)
+            return 0
+        d.param.side_effect, d.write.side_effect = read, write
+        e = Editor(d, 1, 2, Mock())
+        e.guard, e.require_write = Mock(), Mock()
+        e.range, e.size = field.selection, field.size
+        self.assertTrue(correction(e))
+        self.assertEqual(field.text, "до привет ")
+        self.assertEqual(field.span, (10, 0))
+        d.get.assert_not_called()
+
+    def test_windows_chords_and_mac_control(self):
+        from layout_tools import native_action, clean_bindings, ModifierTap
+        for platform, code, mods, vk in [
+            ("mac", "Modifiers", ["ctrl"], -1),
+            ("win", "Modifiers", ["ctrl", "shift"], -1),
+            ("win", "Backquote", ["ctrl"], 192),
+        ]:
+            h = {"code": code, "mods": mods, platform: vk}
+            s = clean_bindings({"correct_hotkey": h}, platform)
+            gesture = ModifierTap()
+            for m in mods:
+                gesture.change(m, m, True)
+            if vk == -1:
+                for m in mods:
+                    pressed = gesture.change(m, m, False)
+            else:
+                gesture.cancel()
+                pressed = set(mods)
+                self.assertIsNone(gesture.change("ctrl", "ctrl", False))
+            self.assertEqual(native_action(s, platform, vk, pressed), "correct_hotkey")
+
+    def test_windows_routing(self):
+        from layout_windows import Windows, AutomationEdit
+        d = Mock()
+        d.focus.return_value = (1, 2, 3)
+        for klass in ("MozillaWindowClass", "Chrome_WidgetWin_1", "QtWindow"):
+            d.name.side_effect = lambda h, b, n: setattr(b, "value", klass) or len(klass)
+            self.assertIsInstance(Windows.capture(d), AutomationEdit)
+        d.send.assert_not_called()
+
+    def test_uia_guard(self):
+        from layout_windows import AutomationEdit
+        d = Mock()
+        d.focus.return_value = (1, 2, 3)
+        e = AutomationEdit(d, (1, 2, 3))
+        e.api, e.types, e.pattern, e.element, e.provider = [Mock() for _ in range(5)]
+        info = e.element.Current
+        info.ProcessId, info.ControlType = 3, e.types.Edit
+        info.IsPassword = True
+        with self.assertRaises(Unavailable):
+            e.current()
+        info.IsPassword = False
+        e.element.Equals.return_value = False
+        with self.assertRaises(Unavailable):
+            e.current()
+        e.provider.GetSelection.assert_not_called()
+        e.element.Equals.return_value = True
+        r = Mock()
+        e.provider.GetSelection.return_value = [r]
+        r.GetAttributeValue.return_value = True
+        with self.assertRaises(Unavailable):
+            e.current()
+        r.GetText.assert_not_called()
+
+    def test_uia_replacement(self):
+        from layout_windows import AutomationEdit
+        import ctypes
+
+        class Span:
+            def __init__(self, a, b):
+                self.p = [a, b]
+
+            def Clone(self):
+                return Span(*self.p)
+
+            def Compare(self, r):
+                return self.p == r.p
+
+            def CompareEndpoints(self, i, r, j):
+                return self.p[i] - r.p[j]
+
+            def MoveEndpointByUnit(self, i, unit, n):
+                old = self.p[i]
+                self.p[i] = min(len(field.text), max(0, old + n))
+                return self.p[i] - old
+
+            def MoveEndpointByRange(self, i, r, j):
+                self.p[i] = r.p[j]
+
+            def GetText(self, n):
+                return field.text[slice(*self.p)][:n]
+
+            def Select(self):
+                field.select((self.p[0], self.p[1] - self.p[0]))
+
+        def connect():
+            e.element, e.start, e.end, e.char = object(), 0, 1, 0
+
+        def send(count, events, size):
+            self.assertEqual([event.payload.key.flags for event in events], [4,6]*(count//2))
+            value = "".join(chr(events[i].payload.key.scan) for i in range(0, count, 2))
+            field.replace(field.span, value)
+            return count
+
+        for src, span, out in [
+            ("до ghbdtn vbh ещё", (3, 10), "до привет мир ещё"),
+            ("до ghbdtn ", None, "до привет "),
+            ("Руддщ", None, "Hello"),
+        ]:
+            field = Text(src, span)
+            e = AutomationEdit(Mock(), (1, 2, 3))
+            e.connect, e.guard = connect, Mock()
+            e.current = lambda: Span(field.span[0], sum(field.span))
+            with patch.object(ctypes, "WinDLL", create=True) as dll:
+                dll.return_value.GetAsyncKeyState.side_effect = [0x8000] + [0]*20
+                dll.return_value.SendInput.side_effect = send
+                self.assertTrue(correction(e))
+            self.assertEqual(field.text, out)
+            self.assertEqual(field.writes, 1)
+            if span is None:
+                self.assertEqual(field.span, (len(out), 0))
+
     def test_message(self):
         self.assertEqual(
             converted("ghjdthm 'njn htgjpbnjhbq"), "проверь этот репозиторий"

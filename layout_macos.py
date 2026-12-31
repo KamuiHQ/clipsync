@@ -292,10 +292,12 @@ class Editor:
             with d.owned(v):
                 if d.typeof(v) != d.bt or d.truth(v):
                     raise Unavailable()
-        for key in ("AXSelectedText", "AXSelectedTextRange"):
-            b = c.c_ubyte()
-            if d.writable(obj, d.names[key], c.byref(b)) or not b.value:
-                raise Unavailable()
+        self.require_write("AXSelectedText")
+
+    def require_write(self, key):
+        b = c.c_ubyte()
+        if self.d.writable(self.obj, self.d.names[key], c.byref(b)) or not b.value:
+            raise Unavailable()
 
     def size(self):
         self.guard()
@@ -328,6 +330,14 @@ class Editor:
         if start < 0 or not 0 <= length <= LIMIT:
             raise Unavailable()
         d, out = self.d, P()
+        # Some editors expose selected text but no parameterized range reads.
+        if length and not getattr(self, "moved", False) and self.range() == (start, length):
+            v = d.get(self.obj, "AXSelectedText", optional=True)
+            if v:
+                with d.owned(v):
+                    selected = d.text(v, length)
+                    if selected:
+                        return selected
         with d.owned(d.pack(4, c.byref(Range(start, length)))) as span:
             if d.param(self.obj, d.names["AXStringForRange"], span, c.byref(out)):
                 raise Unavailable()
@@ -336,6 +346,8 @@ class Editor:
 
     def select(self, span):
         self.guard()
+        self.require_write("AXSelectedTextRange")
+        self.moved = True
         d = self.d
         with d.owned(d.pack(4, c.byref(Range(*span)))) as v:
             if d.write(self.obj, d.names["AXSelectedTextRange"], v):
