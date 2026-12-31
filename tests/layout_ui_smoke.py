@@ -49,8 +49,23 @@ def run(page, os_name):
             assert ctl.settings["layout_hotkey"]["code"] == "F7"
             page.locator("[data-unbind=layout_hotkey]").click()
         else:
-            assert not page.locator("#layoutKey").count()
+            page.locator("#layoutKey").click()
+            page.keyboard.press("Control+Shift")
+            page.wait_for_function("document.getElementById('layoutKey').textContent === 'Ctrl+Shift'")
+            page.locator("[data-unbind=layout_hotkey]").click()
         page.locator("[data-unbind=correct_hotkey]").click()
+        for binding, combo, label in [
+            ("correct", "Control", "⌃" if os_name=="mac" else "Ctrl"),
+            ("layout", "Meta+Shift" if os_name=="mac" else "Control+Shift", "⇧⌘" if os_name=="mac" else "Ctrl+Shift"),
+            ("correct", "Control+Backquote", "⌃`" if os_name=="mac" else "Ctrl+`"),
+        ]:
+            page.locator("#"+binding+"Key").click()
+            page.keyboard.press(combo)
+            page.wait_for_function("([id,label])=>document.getElementById(id).textContent===label",arg=[binding+"Key",label])
+            page.wait_for_timeout(150)
+            assert ctl.settings[binding+"_hotkey"]["label"]==label
+            page.locator("[data-unbind="+binding+"_hotkey]").click()
+            page.wait_for_timeout(100)
         for key in ("layout_sound", "layout_indicator"):
             page.locator("label.switch:has(input[data-k=" + key + "])").click()
         page.wait_for_timeout(120)
@@ -64,7 +79,7 @@ def run(page, os_name):
         assert not errors, errors
         print(
             os_name,
-            "actual settings page: assign/conflict/remove, native Windows unchanged, switches and persistence OK",
+            "actual settings page: assign/conflict/remove, modifier taps, switches and persistence OK",
         )
 
 

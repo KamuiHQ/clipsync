@@ -26,7 +26,7 @@ echo "Python: $PY"
 launchctl unload "$HOME/Library/LaunchAgents/com.clipsync.agent.plist" 2>/dev/null || true
 
 mkdir -p "$APP"
-cp "$DIR/clipsync.py" "$DIR"/layout_{tools,macos,windows}.py "$DIR/ui.html" "$APP/"
+cp "$DIR/clipsync.py" "$DIR"/layout_{tools,macos,windows}.py "$DIR"/layout_*.wav "$DIR/ui.html" "$APP/"
 echo "Ставлю компоненты (минута-две)…"
 "$PY" -m venv "$APP/venv"
 "$APP/venv/bin/python" -m pip install -q --upgrade pip

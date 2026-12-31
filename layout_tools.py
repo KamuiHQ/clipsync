@@ -2,6 +2,8 @@
 
 import re
 import threading
+import time
+from pathlib import Path
 
 HOTKEYS = ("hotkey", "correct_hotkey", "layout_hotkey")
 LIMIT, LOOKBACK = 4096, 256  # UTF-16 units
@@ -31,7 +33,7 @@ def converted(s, yo="`"):
     return s.translate(str.maketrans(keys if lat else {v: k for k, v in keys.items()}))
 
 
-def correction(e, yo="`"):
+def correction(e, yo="`", on_done=None):
     old = e.selection()
     start, length = old
     if start < 0 or not 0 <= length <= LIMIT:
@@ -84,7 +86,48 @@ def correction(e, yo="`"):
         raise
     if target != old and old[0] != sum(target) and e.selection() == (sum(target), 0):
         e.select(old)
+    if on_done:
+        on_done("to_ru" if re.search("[A-Za-z]", original) else "to_en")
     return True
+
+
+def sound_file(name):
+    return str(Path(__file__).resolve().with_name("layout_" + name + ".wav"))
+
+
+class ModifierTap:
+    """Track modifiers only. Any ordinary key cancels the entire gesture."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.down = set()
+        self.peak = set()
+        self.cancelled = False
+        self.started = 0
+
+    def cancel(self):
+        if self.down:
+            self.cancelled = True
+
+    def change(self, physical, mod, down):
+        if down:
+            if not self.down:
+                self.started = time.monotonic()
+            elif physical in self.down or self.releasing:
+                self.cancelled = True
+            self.releasing = False
+            self.down.add(physical)
+            self.peak.add(mod)
+        elif physical in self.down:
+            self.down.remove(physical)
+            self.releasing = True
+            if not self.down:
+                result = self.peak if not self.cancelled and time.monotonic()-self.started < 0.8 else None
+                self.reset()
+                return result
+        else:
+            self.cancel()
 
 
 def allowed_chord(h, platform):
@@ -95,6 +138,9 @@ def allowed_chord(h, platform):
     ):
         return False
     mods, code = set(h["mods"]), h.get("code")
+    if code == "Modifiers":
+        allowed = {"ctrl", "shift", "alt", "cmd"} if platform == "mac" else {"ctrl", "shift", "alt"}
+        return bool(mods) and mods <= allowed and mods not in ({"alt"}, {"shift"}, {"ctrl", "alt"}) and h.get(platform) == -1
     if (
         not isinstance(code, str)
         or not isinstance(h.get(platform), int)
@@ -104,6 +150,8 @@ def allowed_chord(h, platform):
     if not mods <= {"ctrl", "alt", "shift", "cmd" if platform == "mac" else "win"}:
         return False
     f = bool(re.fullmatch(r"F(?:[1-9]|1[0-2])", code))
+    if code == "Backquote" and mods == {"ctrl"}:
+        return h[platform] == (50 if platform == "mac" else 192)
     if code == "Space" or (not f and (len(mods) < 2 or not mods - {"shift"})):
         return False
     if platform == "win" and (
@@ -119,8 +167,6 @@ def clean_bindings(s, platform):
         h = s.get(key)
         if key != "hotkey" and (
             not allowed_chord(h, platform)
-            or key == "layout_hotkey"
-            and platform != "mac"
         ):
             s[key] = None
             continue
@@ -164,12 +210,24 @@ class LayoutRuntime:
                 raise Unavailable()
         return self.driver
 
-    def fire(self, key):
+    def fire(self, key, initial=None):
         if not self.lock.acquire(False):
             return
         try:
             d = self.backend()
             if key == "layout_hotkey":
+                if self.platform == "win":
+                    state = initial or d.sound_state()
+                    def request():
+                        try:
+                            if state and self.settings().get(key):
+                                d.switch(state)
+                        except Exception:
+                            pass
+                        finally:
+                            self.lock.release()
+                    threading.Timer(0.05, request).start()
+                    return
                 from PyObjCTools.AppHelper import callAfter
 
                 pid = d.foreground_id()
@@ -194,7 +252,10 @@ class LayoutRuntime:
                 def work(yo):
                     try:
                         if self.settings().get(key):
-                            correction(editor, yo)
+                            def feedback(name):
+                                if self.settings().get("layout_sound"):
+                                    d.play(name)
+                            correction(editor, yo, feedback)
                     except Exception:
                         pass  # native exceptions can contain private text; never log them
                     finally:
@@ -238,7 +299,7 @@ class LayoutRuntime:
                 and self.last
                 and self.last[3]
                 and state[0] == self.last[0]
-                and state[1] != self.last[1]
+                and {state[2], self.last[2]} == {"EN", "RU"}
             ):
                 d.play()
             self.last = (*state, bool(sound)) if state else None

@@ -21,7 +21,7 @@ if not defined PY (
 
 if not exist "%APP%" mkdir "%APP%"
 copy /Y "%~dp0clipsync.py" "%APP%\clipsync.py" >nul
-for %%F in (layout_tools.py layout_macos.py layout_windows.py) do copy /Y "%~dp0%%F" "%APP%\%%F" >nul
+for %%F in (layout_switch.wav layout_to_en.wav layout_to_ru.wav layout_tools.py layout_macos.py layout_windows.py) do copy /Y "%~dp0%%F" "%APP%\%%F" >nul
 copy /Y "%~dp0ui.html" "%APP%\ui.html" >nul
 echo Ставлю компоненты (минута-две)...
 %PY% -m venv "%APP%\venv"

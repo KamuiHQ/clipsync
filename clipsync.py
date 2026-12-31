@@ -35,7 +35,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from layout_tools import LayoutRuntime, clean_bindings, native_action
+from layout_tools import ModifierTap, LayoutRuntime, clean_bindings, native_action
 
 MAC = sys.platform == "darwin"
 WIN = sys.platform.startswith("win")
@@ -75,7 +75,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.7"
+VERSION = "1.7.1"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -1339,6 +1339,7 @@ class UIController:
         self.settings = get_settings(self.cfg)
         self.history.max_items = int(self.settings["max_items"])
         self.recording = False
+        self.tap = ModifierTap()
         self.layout = LayoutRuntime(lambda: self.settings, "mac" if MAC else "win")
         self.nswin = None
         self.panel = None
@@ -1764,17 +1765,50 @@ class UIController:
     def set_recording(self, on):
         # пока в настройках записываем новое сочетание — старое не перехватываем
         self.recording = bool(on)
+        self.tap.reset()
         return True
 
     def start_hotkey(self, on_hotkey):
         from pynput import keyboard
+        initial = None
+        def modifier(code, name, down):
+            nonlocal initial
+            if self.recording:
+                self.tap.reset()
+                return
+            if down and not self.tap.down:
+                initial = None
+                h = self.settings.get("layout_hotkey")
+                if not MAC and h and h.get("code") == "Modifiers" and name in h["mods"]:
+                    try:
+                        initial = self.layout.backend().sound_state()
+                    except Exception:
+                        pass
+            mods = self.tap.change(code, name, down)
+            if mods:
+                action = self.hotkey_action(-1, mods)
+                if action == "hotkey":
+                    on_hotkey()
+                elif action:
+                    self.layout.fire(action, initial)
+
         if MAC:
             import Quartz
 
             masks = {"cmd": Quartz.kCGEventFlagMaskCommand, "shift": Quartz.kCGEventFlagMaskShift,
                      "alt": Quartz.kCGEventFlagMaskAlternate, "ctrl": Quartz.kCGEventFlagMaskControl}
+            modkeys = {55:"cmd",54:"cmd",56:"shift",60:"shift",58:"alt",61:"alt",59:"ctrl",62:"ctrl"}
             def intercept(event_type, event):
+                if event_type == Quartz.kCGEventFlagsChanged:
+                    code = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
+                    name = modkeys.get(code)
+                    if name:
+                        down = bool(Quartz.CGEventGetFlags(event) & masks[name]) and code not in self.tap.down
+                        modifier(code, name, down)
+                    else:
+                        self.tap.cancel()
                 if event_type == Quartz.kCGEventKeyDown:
+                    self.tap.cancel()
                     code = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
                     flags = Quartz.CGEventGetFlags(event)
                     action = self.hotkey_action(code, {m for m, mask in masks.items() if flags & mask})
@@ -1796,8 +1830,15 @@ class UIController:
                 return user32.GetAsyncKeyState(vk) & 0x8000
 
             held = set()  # only explicitly assigned chord keys; never typed text
+            modkeys = {0x11:"ctrl",0xA2:"ctrl",0xA3:"ctrl",0x10:"shift",0xA0:"shift",0xA1:"shift",
+                       0x12:"alt",0xA4:"alt",0xA5:"alt",0x5B:"win",0x5C:"win"}
             def win_filter(msg, data):
                 vk = data.vkCode
+                if vk in modkeys:
+                    modifier(vk, modkeys[vk], msg in (0x0100, 0x0104))
+                    return True
+                if msg in (0x0100, 0x0104):
+                    self.tap.cancel()
                 if msg in (0x0101, 0x0105):
                     held.discard(vk)
                 elif msg in (0x0100, 0x0104):
@@ -2427,7 +2468,7 @@ def run_tray(sync, ui, first_run=False):
         if new != badge:
             badge = new
             paint()
-        return .35 if (sync.settings.get("layout_indicator") or sync.settings.get("layout_sound")) else 1.5
+        return .04 if sync.settings.get("layout_sound") else .35 if sync.settings.get("layout_indicator") else 1.5
 
     def on_ready(ic):
         ic.visible = True
@@ -2464,6 +2505,9 @@ def selftest():
         import webview  # noqa: F401
         from pynput import keyboard  # noqa: F401
         assert resource("ui.html").exists(), "нет ui.html"
+        from layout_tools import sound_file
+        for name in ("switch", "to_ru", "to_en"):
+            assert Path(sound_file(name)).read_bytes()[:4] == b"RIFF", "нет звука " + name
         if MAC:
             import AppKit  # noqa: F401
             import Quartz  # noqa: F401

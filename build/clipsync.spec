@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(SPECPATH).parent
 MAC = sys.platform == "darwin"
 WIN = sys.platform.startswith("win")
-VERSION = "1.7"
+VERSION = "1.7.1"
 
 hidden = [
     "pystray._darwin" if MAC else "pystray._win32",
@@ -24,7 +24,7 @@ if MAC:
 a = Analysis(
     [str(ROOT / "clipsync.py")],
     pathex=[str(ROOT)],
-    datas=[(str(ROOT / "ui.html"), ".")],
+    datas=[(str(ROOT / "ui.html"), ".")] + [(str(p), ".") for p in ROOT.glob("layout_*.wav")],
     hiddenimports=hidden,
     excludes=["tkinter", "matplotlib", "numpy"],
     noarchive=False,

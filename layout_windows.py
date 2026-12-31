@@ -3,7 +3,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 import os
-from layout_tools import LIMIT, Unavailable
+from layout_tools import LIMIT, Unavailable, sound_file
 
 
 class GUI(c.Structure):
@@ -31,6 +31,8 @@ class Windows:
         self.style = f("GetWindowLongW", w.LONG, w.HWND, c.c_int)
         self.enabled = f("IsWindowEnabled", w.BOOL, w.HWND)
         self.layout = f("GetKeyboardLayout", c.c_void_p, w.DWORD)
+        self.layouts = f("GetKeyboardLayoutList", c.c_int, c.c_int, c.POINTER(c.c_void_p))
+        self.post = f("PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
         self.send = f(
             "SendMessageTimeoutW",
             c.c_ssize_t,
@@ -76,13 +78,28 @@ class Windows:
         lang = self.layout(tid) if tid else None
         return (h, lang, {9: "EN", 25: "RU"}.get(lang & 0x3FF)) if lang else None
 
+    def switch(self, initial):
+        # Windows may already have handled Ctrl+Shift. Never switch it back.
+        if initial != self.sound_state() or initial[2] not in ("RU", "EN"):
+            return
+        target = 25 if initial[2] == "EN" else 9
+        count = self.layouts(0, None)
+        if count <= 0:
+            return
+        installed = (c.c_void_p * count)()
+        for handle in installed[:self.layouts(count, installed)]:
+            if handle and handle & 0x3ff == target:
+                if initial == self.sound_state():
+                    self.post(initial[0], 0x0050, 0, handle)
+                return
+
     @staticmethod
-    def play():
+    def play(name="switch"):
         import winsound
 
         winsound.PlaySound(
-            "SystemDefault",
-            winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+            sound_file(name),
+            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
         )
 
 

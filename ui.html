@@ -265,17 +265,27 @@ function bindingRow(k, label, hint) {
 
 function hotkeyLabel(h) {
   if (!h || !h.code) return "—";
-  const key = (KEYS[h.code] || [0, 0, h.code])[2];
+  const key = h.code === "Modifiers" ? "" : (KEYS[h.code] || [0, 0, h.code])[2];
   if (OS === "mac") {
     const sym = { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘" };
     return ["ctrl", "alt", "shift", "cmd"].filter(m => h.mods.includes(m)).map(m => sym[m]).join("") + key;
   }
   const name = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", win: "Win" };
-  return [...["ctrl", "alt", "shift", "win"].filter(m => h.mods.includes(m)).map(m => name[m]), key].join("+");
+  return [...["ctrl", "alt", "shift", "win"].filter(m => h.mods.includes(m)).map(m => name[m]), key].filter(Boolean).join("+");
+}
+let pendingMods = null;
+function releaseHotkey(e) {
+  if (!pendingMods || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+  const mods = pendingMods;
+  pendingMods = null;
+  if (mods.includes("win") || ["shift","alt","ctrl+alt"].includes(mods.join("+"))) {
+    toast("Попробуй Ctrl или пару клавиш, например Ctrl + Shift"); return;
+  }
+  finishHotkey({code:"Modifiers", mods, mac:-1, win:-1});
 }
 function recordHotkey(e) {
   e.preventDefault(); e.stopPropagation();
-  if (["Meta", "Control", "Alt", "Shift", "CapsLock", "Fn"].includes(e.key)) return;
+  pendingMods = null;
   const btn = $(bindingIds[recordingKey]);
   if (e.key === "Escape") { stopRecording(); return; }
   const mods = [];
@@ -283,6 +293,10 @@ function recordHotkey(e) {
   if (e.altKey) mods.push("alt");
   if (e.shiftKey) mods.push("shift");
   if (e.metaKey) mods.push(OS === "mac" ? "cmd" : "win");
+  if (["Meta", "Control", "Alt", "Shift"].includes(e.key)) {
+    if (mods.length) pendingMods = mods;
+    return;
+  }
   const k = KEYS[e.code];
   if (!k) { toast("Эту клавишу назначить нельзя"); return; }
   const isF = /^F\d+$/.test(e.code);
@@ -290,13 +304,17 @@ function recordHotkey(e) {
   const main = OS === "mac" ? "cmd" : "ctrl";
   if (mods.length === 1 && mods[0] === main && RESERVED.includes(e.code)) { toast("Это сочетание занято системой"); return; }
   const h = { code: e.code, mods, mac: k[0], win: k[1] };
-  if (recordingKey !== "hotkey") {
+  if (recordingKey !== "hotkey" && !(e.code === "Backquote" && mods.join() === "ctrl")) {
     if (e.code === "Space" || (!isF && (mods.length < 2 || !mods.some(m => m !== "shift")))
         || (OS !== "mac" && (mods.includes("win") || (!isF && mods.includes("ctrl") && mods.includes("alt"))))
         || (e.code === "F4" && mods.length === 1 && mods[0] === "alt") || (e.code === "F12" && !mods.length)) {
-      toast("Выбери F-клавишу или другое сочетание с двумя модификаторами"); return;
+      toast("Попробуй Ctrl, Ctrl + Shift, Ctrl + ` или F-клавишу"); return;
     }
   }
+  finishHotkey(h);
+}
+function finishHotkey(h) {
+  const mods = h.mods;
   if (Object.keys(bindingIds).some(k => k !== recordingKey && S[k] && S[k].code === h.code
       && [...S[k].mods].sort().join() === [...mods].sort().join())) {
     toast("Это сочетание уже назначено в ClipSync"); return;
@@ -314,9 +332,14 @@ function startRecording(key = "hotkey") {
   btn.classList.add("rec"); btn.textContent = "Нажми сочетание…";
   if (api()) api().set_recording(true);
   document.addEventListener("keydown", recordHotkey, true);
+  document.addEventListener("keyup", releaseHotkey, true);
+  window.addEventListener("blur", stopRecording);
 }
 function stopRecording() {
   recording = false;
+  pendingMods = null;
+  document.removeEventListener("keyup", releaseHotkey, true);
+  window.removeEventListener("blur", stopRecording);
   document.removeEventListener("keydown", recordHotkey, true);
   const btn = $(bindingIds[recordingKey]);
   if (btn) { btn.classList.remove("rec"); btn.textContent = S[recordingKey] ? hotkeyLabel(S[recordingKey]) : "Назначить"; }
@@ -463,8 +486,8 @@ function renderSettings() {
     <div class="group-title">Раскладка RU / EN</div>
     <div class="card">
       ${bindingRow("correct_hotkey", "Исправить раскладку текста", "Выдели текст или поставь курсор после слова. Только вручную, в поддерживаемых полях")}
-      ${OS === "mac" ? bindingRow("layout_hotkey", "Переключить RU / EN", "Отдельное сочетание. Добавь обе раскладки в macOS") : ""}
-      ${sw("layout_sound", "Звук смены раскладки", "В том числе при штатном переключении")}
+      ${bindingRow("layout_hotkey", "Переключить RU / EN", OS === "mac" ? "Например, ⌘ + ⇧. Нажми и отпусти обе клавиши" : "Например, Ctrl + Shift. Добавь оба языка в Windows")}
+      ${sw("layout_sound", "Звуки раскладки", "Пробел при смене языка, разные щелчки при исправлении текста")}
       ${sw("layout_indicator", "RU / EN на значке ClipSync", OS === "mac" ? "В строке меню" : "В трее Windows, в том числе в совместимых панелях")}
     </div>
 

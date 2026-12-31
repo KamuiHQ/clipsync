@@ -230,6 +230,54 @@ class Features(unittest.TestCase):
             self.assertEqual(c.history.items(), [])
             self.assertIsNone(c.clip.item)
 
+    def test_modifier_taps(self):
+        from layout_tools import ModifierTap
+        tap = ModifierTap()
+        for chord in [("ctrl",), ("ctrl","shift"), ("shift","cmd")]:
+            for name in chord:
+                self.assertIsNone(tap.change(name, name, True))
+            for name in reversed(chord):
+                result = tap.change(name, name, False)
+            self.assertEqual(result, set(chord))
+            for name in chord:
+                tap.change(name, name, True)
+            tap.cancel()  # ordinary key such as C or V
+            for name in chord:
+                self.assertIsNone(tap.change(name, name, False))
+        tap.change(1, "ctrl", True)
+        tap.started -= 2
+        self.assertIsNone(tap.change(1, "ctrl", False))
+
+    def test_assignments(self):
+        from layout_tools import clean_bindings, native_action
+        for platform,first in [("mac","cmd"),("win","ctrl")]:
+            one = dict(code="Modifiers", mods=["ctrl"], mac=-1, win=-1)
+            pair = dict(one, mods=[first,"shift"])
+            s = clean_bindings(dict(correct_hotkey=one, layout_hotkey=pair),platform)
+            self.assertEqual(native_action(s,platform,-1,{"ctrl"}),"correct_hotkey")
+            self.assertEqual(native_action(s,platform,-1,{first,"shift"}),"layout_hotkey")
+            self.assertTrue(allowed_chord(dict(one,code="Backquote",win=192,mac=50),platform))
+            s = clean_bindings(dict(correct_hotkey=one, layout_hotkey=one),platform)
+            self.assertIsNone(s["layout_hotkey"])
+
+    def test_feedback(self):
+        from layout_tools import sound_file
+        import wave
+        sounds = []
+        for word in ("ghbdtn","Руддщ","1234"):
+            correction(Text(word),on_done=sounds.append)
+        self.assertEqual(sounds,["to_ru","to_en"])
+        for name in sounds + ["switch"]:
+            with wave.open(sound_file(name)) as wav:
+                self.assertLess(wav.getnframes()/wav.getframerate(),0.35)
+
+    def test_win_native_switch_does_not_toggle_back(self):
+        from layout_windows import Windows
+        d = Mock()
+        d.sound_state.return_value = (1,1049,"RU")
+        Windows.switch(d,(1,1033,"EN"))
+        d.post.assert_not_called()
+
     def test_system_shortcuts_remain_free(self):
         h = lambda code, mods: {"code": code, "win": 40, "mac": 42, "mods": mods}
         for case in (

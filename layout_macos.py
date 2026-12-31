@@ -3,7 +3,7 @@
 import ctypes as c
 import os
 from contextlib import ExitStack, contextmanager
-from layout_tools import LIMIT, Unavailable
+from layout_tools import LIMIT, Unavailable, sound_file
 
 P, I, J = c.c_void_p, c.c_long, c.c_int32
 
@@ -232,12 +232,20 @@ class Mac:
                 {"en": "EN", "ru": "RU"}.get(lang),
             )
 
-    @staticmethod
-    def play():
+    def play(self, name="switch"):
+        from PyObjCTools.AppHelper import callAfter
+        from Foundation import NSThread
+        if not NSThread.isMainThread():
+            callAfter(self.play, name)
+            return
         from AppKit import NSSound
-
-        snd = NSSound.soundNamed_("Tink")
+        if not hasattr(self, "_sounds"):
+            self._sounds = {}
+        if name not in self._sounds:
+            self._sounds[name] = NSSound.alloc().initWithContentsOfFile_byReference_(sound_file(name), False)
+        snd = self._sounds[name]
         if snd:
+            snd.stop()
             snd.play()
 
 
