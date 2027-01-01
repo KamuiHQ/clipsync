@@ -137,7 +137,7 @@
   .opt { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 8px 12px; }
   .opt + .opt { border-top: 0.5px solid var(--line); }
   .opt .label { flex: 1; min-width: 0; }
-  .opt .hint { display: block; font-size: 11.5px; color: var(--faint); margin-top: 1px; }
+  .opt .hint { display: block; font-size: 12px; color: var(--text); opacity: .72; margin-top: 3px; line-height: 1.35; }
   .opt .value { color: var(--dim); font-variant-numeric: tabular-nums; }
 
   .switch { position: relative; width: 34px; height: 20px; flex: none; }
@@ -187,6 +187,16 @@
     opacity: 0; transition: opacity .15s, transform .15s; pointer-events: none;
   }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  #upgrade { width: min(356px, 90vw); padding: 24px; border-radius: 18px; background: var(--bg-solid);
+    color: var(--text); border: 1px solid var(--line); box-shadow: var(--shadow); text-align: center; margin: auto; }
+  #upgrade::backdrop { background: rgba(8,14,25,.49); backdrop-filter: blur(5px); }
+  #upgrade svg { color: var(--accent); background: rgba(10,132,255,.13); border-radius: 14px; padding: 10px; }
+  #upgrade h2 { font-size: 18px; margin: 14px 0 8px; }
+  #upgrade p { font-size: 13px; opacity: .8; line-height: 1.5; margin: 0 0 20px; }
+  #upgrade footer { display: flex; gap: 10px; }
+  #upgrade button { flex: 1; font-size: 13px; padding: 9px; }
+  #upgrade .primary { background: #066ad8; }
+  .btn:disabled { opacity: .55; }
 </style>
 </head>
 <body>
@@ -232,6 +242,12 @@
   <div class="toast" id="toast"></div>
 </div>
 
+<dialog id="upgrade" aria-labelledby="upgradeTitle" aria-describedby="upgradeDetails">
+  <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3q0 2 2 2h12q2 0 2-2v-3"/></svg>
+  <h2 id="upgradeTitle"></h2>
+  <p id="upgradeDetails"></p>
+  <footer><button class="btn" id="later" autofocus>Позже</button><button class="btn primary" id="install">Обновить</button></footer>
+</dialog>
 <script>
 let OS = document.documentElement.dataset.os || (/Mac/.test(navigator.platform) ? "mac" : "win");
 let MOD = OS === "mac" ? "⌘" : "Ctrl+";
@@ -260,7 +276,7 @@ const bindingIds = {hotkey: "hotkeyBtn", correct_hotkey: "correctKey", layout_ho
 function bindingRow(k, label, hint) {
   return `<div class="opt"><div class="label">${label}<span class="hint">${hint}</span></div>
     <button class="btn hk" id="${bindingIds[k]}" data-bind="${k}">${esc(S[k] ? hotkeyLabel(S[k]) : "Назначить")}</button>
-    ${S[k] ? `<button class="btn" data-unbind="${k}" aria-label="Убрать сочетание">Убрать</button>` : ""}</div>`;
+    ${S[k] ? `<button class="btn" data-unbind="${k}" aria-label="Убрать сочетание">Снять</button>` : ""}</div>`;
 }
 
 function hotkeyLabel(h) {
@@ -462,7 +478,7 @@ function setStatus(st) {
   $("accessBanner").hidden = st.access !== false;
   $("dot").className = "dot" + (st.paused ? " paused" : st.online ? " on" : "");
   $("statusText").textContent = st.paused ? "Пауза" : st.online ? st.label : "Нет связи";
-  if (!$("settingsView").hidden) { const el = $("syncState"); if (el) { el.innerHTML = syncStateHtml(); $("vpnHint").textContent = vpnHint(); } const u = $("updateText"); if (u) u.textContent = st.update || ""; }
+  if (!$("settingsView").hidden) { const el = $("syncState"); if (el) { el.innerHTML = syncStateHtml(); $("vpnHint").textContent = vpnHint(); } const u = $("updateText"); if (u) u.textContent = st.update || ""; if ($("updateBtn")) $("updateBtn").disabled = !!st.busy; }
 }
 function applyLook() {
   document.documentElement.dataset.theme = S.theme || "auto";
@@ -484,31 +500,32 @@ function seg(key, label, options, hint) {
     options.map(([v, t]) => `<button data-v="${v}" class="${String(S[key]) === String(v) ? "on" : ""}">${t}</button>`).join("") + `</div></div>`;
 }
 function vpnHint() {
-  return S.sync && status.vpn && !status.online ? "Включён VPN. Разреши в нём доступ к локальной сети" : "";
+  return S.sync && status.vpn && !status.online ? "Проверьте, разрешён ли доступ к локальной сети через VPN" : "";
 }
 function syncStateHtml() {
   if (!S.sync) return '<span class="dot paused"></span> Выключена';
   return status.online
     ? `<span class="dot on"></span> Подключено: ${esc((status.peers || []).join(", ") || status.label)}`
-    : '<span class="dot"></span> Ищу второй компьютер…';
+    : '<span class="dot"></span> Поиск второго компьютера…';
 }
 function renderSettings() {
   $("settings").innerHTML = `
     <div class="group-title">Основные</div>
     <div class="card">
       ${sw("autostart", "Запускать при входе в систему")}
-      <div class="opt"><div class="label">Открыть историю<span class="hint">Нажми и введи своё сочетание</span></div>
+      <div class="opt"><div class="label">Открыть историю<span class="hint">Нажмите кнопку справа, затем нужные клавиши</span></div>
         <button class="btn hk" id="hotkeyBtn" data-bind="hotkey">${esc(hotkeyLabel(S.hotkey))}</button></div>
       ${seg("position", "Где показывать окно", [["cursor", "У курсора"], ["center", "По центру"]])}
     </div>
 
     <div class="group-title">Раскладка RU / EN</div>
     <div class="card">
-      ${bindingRow("correct_hotkey", "Исправить раскладку текста", "Выдели текст или поставь курсор после слова. Только вручную, в поддерживаемых полях")}
-      ${OS === "win" ? `<div class="opt"><div class="label">Быстрый выбор<span class="hint" id="correctionState">${esc(status.correction || "Нажми и отпусти одну клавишу. Можно назначить F1–F11.")}</span></div><button class="btn" data-single="ctrl">Ctrl</button><button class="btn" data-single="shift">Shift</button><button class="btn" id="ctrlYo">Ctrl+Ё</button></div>` : ""}
-      ${bindingRow("layout_hotkey", "Переключить RU / EN", OS === "mac" ? "Например, ⌘ + ⇧. Нажми и отпусти обе клавиши" : "Ctrl, Shift, F1–F11 или сочетание. Добавь оба языка в Windows")}
-      ${sw("layout_sound", "Звуки раскладки", "Пробел при смене языка, разные щелчки при исправлении текста")}
-      ${sw("layout_indicator", "RU / EN на значке ClipSync", OS === "mac" ? "В строке меню" : "В трее Windows, в том числе в совместимых панелях")}
+      ${bindingRow("correct_hotkey", "Исправить набранный текст", "Меняет раскладку выделенного текста или слова перед курсором. Например, Ghbdtn → Привет")}
+      ${OS === "win" ? `<div class="opt"><div class="label">Клавиши для исправления<span class="hint" id="correctionState">${esc(status.correction || "")}</span></div><button class="btn" data-single="ctrl">Ctrl</button><button class="btn" data-single="shift">Shift</button><button class="btn" id="ctrlYo">Ctrl+Ё</button></div>` : ""}
+      ${OS === "win" ? sw("extended_edit", "Исправление текста в браузерах и других приложениях", "По горячей клавише ClipSync запрашивает текст через Windows UI Automation. Работает не во всех полях") : ""}
+      ${bindingRow("layout_hotkey", "Сменить язык ввода", "Переключает русский и английский. Набранный текст остаётся без изменений")}
+      ${sw("layout_sound", "Звук при смене языка и исправлении текста")}
+      ${sw("layout_indicator", "Показывать RU или EN на значке ClipSync")}
     </div>
 
     <div class="group-title">История</div>
@@ -517,7 +534,7 @@ function renderSettings() {
         <button class="chip ${S.save_text ? "on" : ""}" data-chip="save_text">Текст</button>
         <button class="chip ${S.save_images ? "on" : ""}" data-chip="save_images">Картинки</button>
         <button class="chip ${S.save_files ? "on" : ""}" data-chip="save_files">Файлы</button></div></div>
-      ${sw("screenshots", "Новые скриншоты — сразу в историю", OS === "mac" ? "И на второй комп. Даже обычные ⇧⌘3 и ⇧⌘4, которые сохраняются файлом" : "И на второй комп. Даже Win+PrtScn, который сохраняет файлом")}
+      ${sw("screenshots", "Добавлять скриншоты в историю", "При включённой синхронизации скриншоты передаются на второй компьютер")}
       ${seg("max_items", "Хранить записей", [[50, "50"], [100, "100"], [200, "200"], [500, "500"]], "Закреплённые не считаются")}
       <div class="opt"><div class="label">Очистить историю<span class="hint">Закреплённые останутся</span></div>
         <button class="btn danger" id="clearBtn">Очистить</button></div>
@@ -525,27 +542,27 @@ function renderSettings() {
 
     <div class="group-title">Синхронизация</div>
     <div class="card">
-      ${sw("sync", "Синхронизация с другим компьютером", "Работает, когда оба компа в одном Wi-Fi")}
+      ${sw("sync", "Синхронизация с другим компьютером", "Оба компьютера должны быть в одной локальной сети")}
       <div class="opt"><div class="label">Состояние<span class="hint" id="vpnHint">${vpnHint()}</span></div><div class="status" id="syncState">${syncStateHtml()}</div></div>
       <div class="opt"><div class="label">Передавать</div><div class="chips">
         <button class="chip ${S.sync_text ? "on" : ""}" data-chip="sync_text">Текст</button>
         <button class="chip ${S.sync_images ? "on" : ""}" data-chip="sync_images">Картинки</button>
         <button class="chip ${S.sync_files ? "on" : ""}" data-chip="sync_files">Файлы</button></div></div>
-      <div class="opt" id="codeRow"><div class="label">Код пары<span class="hint">Одинаковый на обоих компах</span></div>
+      <div class="opt" id="codeRow"><div class="label">Код пары<span class="hint">Укажите один и тот же код на обоих компьютерах</span></div>
         <span class="code">${esc(info.code || "")}</span><button class="btn" id="codeBtn">Изменить</button></div>
       <div class="opt"><div class="label">Имя этого компьютера</div>
         <input class="field" id="nameField" value="${esc(info.name || "")}" maxlength="24" spellcheck="false"></div>
       <div class="opt"><div class="label">Полученные файлы<span class="hint">Загрузки → ClipSync</span></div>
         <button class="btn" id="folderBtn">Открыть папку</button></div>
-      ${seg("keep_files_days", "Хранить полученные", [[7, "7 дн."], [30, "30 дн."], [90, "90 дн."], [0, "Без срока"]], "Потом в корзину. Вышли за лимит истории — сразу")}
+      ${seg("keep_files_days", "Срок хранения копий", [[7, "7 дн."], [30, "30 дн."], [90, "90 дн."], [0, "Без срока"]], "Копии перемещаются в корзину по истечении срока или при превышении лимита истории")}
     </div>
 
     <div class="group-title">Внешний вид</div>
     <div class="card">
       ${seg("theme", "Тема", [["auto", "Авто"], ["dark", "Тёмная"], ["light", "Светлая"]])}
-      ${sw("show_time", "Показывать, когда скопировано")}
-      ${sw("show_source", "Показывать, с какого компьютера")}
-      ${OS === "mac" ? sw("over_fullscreen", "Поверх программ во весь экран", "Выключи, если окно перестанет откликаться. Сработает после перезапуска ClipSync") : ""}
+      ${sw("show_time", "Показывать время копирования")}
+      ${sw("show_source", "Показывать имя компьютера")}
+      ${OS === "mac" ? sw("over_fullscreen", "Поверх программ во весь экран", "Изменение вступит в силу после перезапуска ClipSync") : ""}
     </div>
 
     <div class="group-title">Конфиденциальность</div>
@@ -554,13 +571,13 @@ function renderSettings() {
     </div>
     <div class="group-title">Обновления</div>
     <div class="card">
-      ${sw("auto_update", "Обновлять автоматически", "ClipSync сам скачает новую версию и перезапустится")}
+      ${sw("auto_update", "Проверять обновления автоматически", "Перед загрузкой новой версии ClipSync запросит подтверждение")}
       <div class="opt"><div class="label">Версия ${esc(info.version || "")}<span class="hint" id="updateText">${esc(status.update || "")}</span></div>
-        <button class="btn" id="updateBtn">Проверить</button></div>
+        <button class="btn" id="updateBtn" ${status.busy ? "disabled" : ""}>Проверить</button></div>
     </div>
-    <div class="group-title">Если что-то не работает</div>
+    <div class="group-title">Диагностика</div>
     <div class="card">
-      <div class="opt"><div class="label">Журнал работы<span class="hint">Файлы clipsync.log и ui.log — пришли их, чтобы разобраться</span></div>
+      <div class="opt"><div class="label">Журнал работы<span class="hint">Открыть папку с журналами ClipSync</span></div>
         <button class="btn" id="logsBtn">Открыть</button></div>
     </div>
     <div class="version">ClipSync ${esc(info.version || "")}</div>`;
@@ -640,8 +657,43 @@ $("settings").addEventListener("focusout", e => {
 });
 
 // ================= связь с программой
+const upgrade = $("upgrade");
+let activeOffer = null;
+function offer(item, standalone=false) {
+  if (!item || !item.id) return;
+  if (recording) stopRecording();
+  activeOffer = { ...item, standalone };
+  $("upgradeTitle").textContent = "Обновить ClipSync до " + item.version + "?";
+  $("upgradeDetails").textContent = "Установлена версия " + info.version + ". После установки обновления ClipSync перезапустится.";
+  if (!upgrade.open) upgrade.showModal();
+  $("later").focus();
+}
+async function respond(action) {
+  const item = activeOffer;
+  if (!item || !api()) return;
+  activeOffer = null;
+  upgrade.close();
+  try {
+    if (await api().reply_update(item.id, action)) {
+      if (action === "later" && item.standalone) hide();
+      if (action === "install") {
+        openSettings();
+        $("updateText").textContent = "Подготовка к загрузке…";
+        $("updateBtn").disabled = true;
+        $("updateBtn").scrollIntoView({block:"center"});
+      }
+      return;
+    }
+  } catch (_) {}
+  toast("Проверьте обновления ещё раз");
+}
+$("install").onclick = () => respond("install");
+$("later").onclick = () => respond("later");
+upgrade.oncancel = e => { e.preventDefault(); respond("later"); };
 window.app = {
+  offer,
   open(data) {
+    if (upgrade.open) { upgrade.close(); activeOffer = null; }
     OS = data.os || OS;
     MOD = OS === "mac" ? "⌘" : "Ctrl+"; ALT = OS === "mac" ? "⌥" : "Alt+";
     document.body.classList.toggle("vibrant", !!data.vibrant);
@@ -650,9 +702,10 @@ window.app = {
     applyLook(); setStatus(data.status);
     q.value = ""; filter = "all";
     document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.f === "all"));
-    if (data.view === "settings") openSettings(); else closeSettings();
+    if (data.view === "settings" || data.view === "update") openSettings(); else closeSettings();
     render();
-    if (data.view !== "settings") { q.focus(); setTimeout(() => q.focus(), 60); }
+    if (data.view === "update") offer(data.status.offer, true);
+    else if (data.view !== "settings") { q.focus(); setTimeout(() => q.focus(), 60); }
   },
   setStatus,
 };
@@ -675,7 +728,7 @@ list.addEventListener("click", e => {
   const r = e.target.closest(".row"); if (r) choose(+r.dataset.i);
 });
 document.addEventListener("keydown", e => {
-  if (recording) return;
+  if (upgrade.open || recording) return;
   if (e.key === "Escape") {
     if (!$("settingsView").hidden) closeSettings(); else hide();
     return;

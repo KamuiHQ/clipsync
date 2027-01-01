@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(SPECPATH).parent
 MAC = sys.platform == "darwin"
 WIN = sys.platform.startswith("win")
-VERSION = "1.7.3"
+VERSION = "1.8"
 
 hidden = [
     "pystray._darwin" if MAC else "pystray._win32",
@@ -17,6 +17,9 @@ hidden = [
     "send2trash",
 ]
 if WIN:
+    from comtypes.client import GetModule
+    uia = GetModule("UIAutomationCore.dll")
+    hidden += [uia.__name__, uia.__wrapper_module__.__name__]
     hidden += ["win32com.client", "win32clipboard", "win32con", "webview.platforms.winforms", "webview.platforms.edgechromium"]
 if MAC:
     hidden += ["webview.platforms.cocoa", "Quartz", "AppKit", "Foundation", "PyObjCTools.AppHelper"]

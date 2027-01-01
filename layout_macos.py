@@ -129,6 +129,12 @@ class Mac:
             raise Unavailable()
         return v.value
 
+    @staticmethod
+    def input_stamp():
+        import Quartz as q
+        return tuple(q.CGEventSourceCounterForEventType(q.kCGEventSourceStateCombinedSessionState, k)
+                     for k in (q.kCGEventKeyDown, q.kCGEventLeftMouseDown, q.kCGEventLeftMouseDragged))
+
     def foreground_id(self):
         from AppKit import NSWorkspace
 
@@ -148,7 +154,7 @@ class Mac:
             )
             self.timeout(obj, 0.10)
             e = Editor(self, obj, system, stack)
-            # Anchor focus and caret synchronously; all content and full guards run off the tap.
+            # Called on the background worker, never in the keyboard callback.
             e.initial = e.range()
             return e
         except BaseException:
@@ -266,7 +272,8 @@ class Editor:
         d, obj = self.d, self.obj
         pid = c.c_int()
         if (
-            d.secure()
+            (hasattr(self, "stamp") and self.stamp != d.input_stamp())
+            or d.secure()
             or d.pid(obj, c.byref(pid))
             or pid.value in (0, os.getpid())
             or pid.value != d.foreground_id()
@@ -275,6 +282,10 @@ class Editor:
         with d.owned(d.get(self.system, "AXFocusedUIElement")) as now:
             if not d.equal(obj, now):
                 raise Unavailable()
+        # Role and subrole are stable for this single focused element.
+        if getattr(self, "checked_role", False):
+            self.check_protected()
+            return
         with d.owned(d.get(obj, "AXRole")) as v:
             if d.text(v, 64) not in ("AXTextArea", "AXTextField"):
                 raise Unavailable()
@@ -287,12 +298,19 @@ class Editor:
                     "AXUnknown",
                 ):
                     raise Unavailable()
+        self.check_protected()
+        self.checked_role = True
+
+    def check_protected(self):
+        d, obj = self.d, self.obj
         v = d.get(obj, "AXProtectedContent", optional=True)
         if v:
             with d.owned(v):
                 if d.typeof(v) != d.bt or d.truth(v):
                     raise Unavailable()
-        self.require_write("AXSelectedText")
+        if not getattr(self, "can_write_text", False):
+            self.require_write("AXSelectedText")
+            self.can_write_text = True
 
     def require_write(self, key):
         b = c.c_ubyte()
@@ -352,6 +370,14 @@ class Editor:
         with d.owned(d.pack(4, c.byref(Range(*span)))) as v:
             if d.write(self.obj, d.names["AXSelectedTextRange"], v):
                 raise Unavailable()
+
+    def restore_selection(self, span, value):
+        caret = (sum(span), 0)
+        if self.selection() != caret:
+            return
+        self.require_write("AXSelectedTextRange")
+        if self.read(*span) == value and self.selection() == caret:
+            self.select(span)
 
     def replace(self, expected, value):
         if self.selection() != expected:

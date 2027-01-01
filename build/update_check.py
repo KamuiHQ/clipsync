@@ -45,6 +45,7 @@ time.sleep(9)
 before = pids()
 print("до обновления:", before)
 ok, end = False, time.time() + 150
+accepted = False
 while time.time() < end and not ok:
     time.sleep(2)
     try:
@@ -52,8 +53,15 @@ while time.time() < end and not ok:
         state = json.loads((home / "update.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         continue
+    if not accepted and state.get("offer"):
+        offer = state["offer"]
+        assert offer["version"] == "99.0" and not replaced and not (home / "update" / setup.name).exists()
+        tmp = home / "update.reply.tmp"
+        tmp.write_text(json.dumps({"id": offer["id"], "action": "install"}), encoding="utf-8")
+        os.replace(tmp, home / "update.reply")
+        accepted = True
     now = pids()
-    ok = replaced and len(now) >= 2 and not (now & before) and state.get("installing") is False
+    ok = accepted and replaced and len(now) >= 2 and not (now & before) and state.get("installing") is False
 time.sleep(20)                       # не должен уйти в обновление по кругу
 after = pids()
 print("после обновления:", after)

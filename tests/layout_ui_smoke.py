@@ -22,13 +22,14 @@ def run(page, os_name):
             clip=cs.FakeClipboard(), history=cs.History(Path(td) / "history.db")
         )
         api = cs.WebApi(ctl)
+        page.expose_function("statusNative", api.get_status)
         page.expose_function("saveNative", api.save_settings)
         page.expose_function("recordNative", api.set_recording)
         errors = []
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         page.goto(Path(cs.__file__).with_name("ui.html").as_uri())
         page.evaluate(
-            "window.pywebview={api:{save_settings:window.saveNative,set_recording:window.recordNative}}"
+            "window.pywebview={api:{get_status:window.statusNative,save_settings:window.saveNative,set_recording:window.recordNative}}"
         )
         state = ctl.state("settings")
         page.evaluate("data => app.open(data)", state)
@@ -87,6 +88,19 @@ def run(page, os_name):
         assert ctl.settings["layout_sound"] and ctl.settings["layout_indicator"]
         page.evaluate("data=>app.open(data)", ctl.state("settings"))
         assert page.locator("input[data-k=layout_indicator]").is_checked()
+        page.evaluate("""() => {
+            window.replies = [];
+            window.pywebview.api.reply_update = async (id, action) => { replies.push([id,action]); return true; };
+            app.offer({id:"example", version:"99.0"});
+        }""")
+        assert page.locator("#upgrade").is_visible()
+        assert page.evaluate("document.activeElement.id") == "later"
+        page.keyboard.press("Escape")
+        page.wait_for_function("replies.length === 1")
+        assert page.evaluate("replies[0][1]") == "later"
+        page.evaluate('app.offer({id:"next", version:"99.0"})')
+        page.locator("#install").click()
+        assert page.evaluate("replies[1]") == ["next", "install"]
         assert not errors, errors
         print(
             os_name,

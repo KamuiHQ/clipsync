@@ -1,10 +1,11 @@
 """Foreground editing via Win32 controls or Windows UI Automation."""
 
+from contextlib import contextmanager
 import ctypes as c
 from ctypes import wintypes as w
 import os
 import time
-from layout_tools import LIMIT, LOOKBACK, Unavailable, sound_file, units
+from layout_tools import LIMIT, LOOKBACK, Unavailable, sound_file, units, correction
 
 
 class GUI(c.Structure):
@@ -13,6 +14,10 @@ class GUI(c.Structure):
         + [(k, w.HWND) for k in ("active", "focus", "capture", "menu", "move", "caret")]
         + [("rect", w.RECT)]
     )
+
+
+class LastInput(c.Structure):
+    _fields_ = [("size", w.UINT), ("tick", w.DWORD)]
 
 
 class Windows:
@@ -24,6 +29,8 @@ class Windows:
             fn.restype, fn.argtypes = out, args
             return fn
 
+        self.input_info = f("GetLastInputInfo", w.BOOL, c.POINTER(LastInput))
+        self.key_state = f("GetAsyncKeyState", c.c_short, c.c_int)
         self.foreground = f("GetForegroundWindow", w.HWND)
         self.thread = f("GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
         self.child = f("IsChild", w.BOOL, w.HWND, w.HWND)
@@ -114,6 +121,102 @@ class Windows:
         )
 
 
+    def input_tick(self):
+        stamp = LastInput(c.sizeof(LastInput), 0)
+        if not self.input_info(c.byref(stamp)):
+            raise Unavailable()
+        return stamp.tick
+
+    def correct(self, target, assigned_key, extended=False):
+        """Called outside the hook. A stalled provider must not stall future shortcuts."""
+        if self.focus() != target:
+            raise Unavailable()
+        editor = self.capture()
+        if editor.target != target:
+            raise Unavailable()
+        if isinstance(editor, AutomationEdit):
+            if not extended:
+                return "Для этого поля нужна поддержка Windows UI Automation", None
+            # Wait for the actual chord to be released before taking a timestamp.
+            keys = [16, 17, 18, 91, 92]
+            if assigned_key > 0:
+                keys.append(assigned_key)
+            for _ in range(80):
+                if not any(self.key_state(vk) & 0x8000 for vk in keys):
+                    break
+                time.sleep(.01)
+            else:
+                return "Отпусти клавиши и повтори", None
+            if self.focus() != target or self.key_state(1) & 0x8000:
+                raise Unavailable()
+            return isolated_correction(target, self.input_tick())
+        return apply_correction(editor)
+
+
+def apply_correction(editor):
+    sounds = []
+    try:
+        if correction(editor, on_done=sounds.append):
+            return "Текст исправлен", sounds[0]
+        return "Нет подходящего слова или выделения", None
+    except Exception:
+        return getattr(editor, "stage", "Поле недоступно или защищено"), None
+    finally:
+        editor.close()
+
+
+def _uia_worker(sender, target, stamp, expiry):
+    # One short-lived COM client per explicit correction. No text crosses IPC.
+    try:
+        import sys
+        sys.coinit_flags = 0  # COINIT_MULTITHREADED, before importing comtypes
+        driver = Windows()
+        if time.monotonic() >= expiry or driver.focus() != target:
+            return
+        editor = AutomationEdit(driver, target)
+        editor.expiry = expiry
+        editor.stamp = stamp
+        sender.send(apply_correction(editor))
+    except Exception:
+        pass
+    finally:
+        sender.close()
+
+
+def isolated_correction(target, stamp, timeout=2.5, context=None):
+    import multiprocessing
+    ctx = context or multiprocessing.get_context("spawn")
+    with _pipe(ctx) as (receiver, sender):
+        expiry = time.monotonic() + timeout
+        proc = ctx.Process(target=_uia_worker, args=(sender, target, stamp, expiry), daemon=True)
+        proc.start()
+        try:
+            sender.close()
+            if not receiver.poll(max(0, expiry - time.monotonic())):
+                return "Редактор не ответил вовремя", None
+            try:
+                return receiver.recv()
+            except EOFError:
+                return "Поле сменилось или недоступно", None
+        finally:
+            proc.join(.08)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(.25)
+            if not proc.is_alive():
+                proc.close()
+
+
+@contextmanager
+def _pipe(ctx):
+    receiver, sender = ctx.Pipe(duplex=False)
+    try:
+        yield receiver, sender
+    finally:
+        receiver.close()
+        sender.close()
+
+
 NATIVE = {"edit", "richedit20w", "richedit50w", "richeditd2dpt"}
 
 
@@ -202,6 +305,79 @@ class Edit:
         )  # undoable EM_REPLACESEL only on bound control
 
 
+class NativeRanges:
+    """Read a single selection; a caret is usable only when active and collapsed."""
+
+    def __init__(self, text, text2, provider_error=OSError):
+        self.provider_error = provider_error
+        self.text = text
+        self.text2 = text2
+        self.initial = True
+
+    def GetSelection(self):
+        tries = 2 if self.initial else 1
+        self.initial = False
+        for attempt in range(tries):
+            try:
+                ranges = self.text.GetSelection()
+            except (OSError, self.provider_error):
+                ranges = None
+            count = ranges.Length if ranges else 0
+            if count > 1:
+                raise Unavailable("multiple")
+            if count == 1:
+                return [ranges.GetElement(0)]
+            if attempt + 1 < tries:
+                time.sleep(.015)
+        if self.text2:
+            active, caret = self.text2.GetCaretRange()
+            if active and caret and caret.CompareEndpoints(0, caret, 1) == 0:
+                return [caret]
+        return []
+
+
+class NativeElement:
+    def __init__(self, client, raw):
+        self.client, self.raw = client, raw
+
+    @property
+    def Current(self):
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self.raw, "Current" + name)
+
+    def Equals(self, other):
+        return bool(other and self.client.CompareElements(self.raw, other))
+
+    def GetCurrentPropertyValue(self, key, ignore_default):
+        return self.raw.GetCurrentPropertyValueEx(key, ignore_default)
+
+    def GetCurrentPattern(self, key):
+        from types import SimpleNamespace
+        from comtypes.gen import UIAutomationClient as uia
+        value = self.raw.GetCurrentPattern(key).QueryInterface(uia.IUIAutomationValuePattern)
+        return SimpleNamespace(Current=SimpleNamespace(IsReadOnly=value.CurrentIsReadOnly))
+
+
+class NativeClient:
+    def __init__(self, uia):
+        from comtypes.client import CreateObject
+        self.uia = uia
+        self.client = CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+        self.IsPasswordProperty = getattr(uia, "UIA_IsPasswordPropertyId", 30019)
+        self.NotSupported = object()
+        self.walker = self.client.RawViewWalker
+
+    @property
+    def FocusedElement(self):
+        return self.client.GetFocusedElement()
+
+    def GetParent(self, node):
+        raw = self.walker.GetParentElement(node.raw)
+        return NativeElement(self.client, raw) if raw else None
+
+
 class AutomationEdit:
     """One UIA selection or a bounded window around a caret. Worker thread only."""
 
@@ -214,24 +390,39 @@ class AutomationEdit:
         self.element = None
 
     def connect(self):
-        # pywebview on Windows already hosts pythonnet.
-        import clr
-        clr.AddReference("UIAutomationTypes")
-        clr.AddReference("UIAutomationClient")
-        from System.Windows.Automation import (
-            AutomationElement, ControlType, TextPattern, TreeWalker, ValuePattern
-        )
-        from System.Windows.Automation.Text import TextPatternRangeEndpoint, TextUnit
+        from types import SimpleNamespace
+        from comtypes import COMError
+        from comtypes.client import GetModule
+        import sys
+        if not getattr(sys, "frozen", False):
+            GetModule("UIAutomationCore.dll")
+        from comtypes.gen import UIAutomationClient as uia
 
-        self.api, self.types, self.pattern = AutomationElement, ControlType, TextPattern
-        self.start, self.end = TextPatternRangeEndpoint.Start, TextPatternRangeEndpoint.End
-        self.char = TextUnit.Character
-        self.walker, self.value_pattern = TreeWalker.RawViewWalker, ValuePattern.Pattern
+        self.api = NativeClient(uia)
+        self.types = SimpleNamespace(Edit=getattr(uia, "UIA_EditControlTypeId", 50004),
+            Document=getattr(uia, "UIA_DocumentControlTypeId", 50030), Custom=getattr(uia, "UIA_CustomControlTypeId", 50025),
+            ComboBox=getattr(uia, "UIA_ComboBoxControlTypeId", 50003))
+        self.pattern = SimpleNamespace(IsReadOnlyAttribute=getattr(uia, "UIA_IsReadOnlyAttributeId", 40015))
+        self.start, self.end, self.char = 0, 1, 0  # Start, End, TextUnit_Character
+        self.walker, self.value_pattern = self.api, getattr(uia, "UIA_ValuePatternId", 10002)
         self.stage = "Не найдено поле с фокусом"
-        self.element = self.api.FocusedElement
+        raw = self.api.FocusedElement
+        if not raw:
+            raise Unavailable()
+        self.element = NativeElement(self.api.client, raw)
         self.guard()
         self.stage = "Поле не предоставляет доступ к тексту"
-        self.provider = self.element.GetCurrentPattern(self.pattern.Pattern)
+        text = raw.GetCurrentPattern(getattr(uia, "UIA_TextPatternId", 10014))
+        if not text:
+            raise Unavailable()
+        text2 = None
+        try:
+            ext = raw.GetCurrentPattern(getattr(uia, "UIA_TextPattern2Id", 10024))
+            if ext:
+                text2 = ext.QueryInterface(uia.IUIAutomationTextPattern2)
+        except (COMError, AttributeError):
+            pass
+        self.provider = NativeRanges(text.QueryInterface(uia.IUIAutomationTextPattern), text2, COMError)
 
     def belongs_to_window(self, pid):
         if pid in (0, os.getpid()):
@@ -252,7 +443,16 @@ class AutomationEdit:
             node = self.walker.GetParent(node)
         return False
 
+    def check_input(self):
+        if getattr(self, "stamp", None) is not None and self.d.input_tick() != self.stamp:
+            self.stage = "Ввод изменился, исправление отменено"
+            raise Unavailable()
+
     def guard(self):
+        self.check_input()
+        if time.monotonic() >= getattr(self, "expiry", float("inf")):
+            self.stage = "Редактор не ответил вовремя"
+            raise Unavailable()
         self.stage = "Фокус изменился или поле защищено"
         if (self.d.focus() != self.target or self.element is None
                 or not self.element.Equals(self.api.FocusedElement)):
@@ -273,14 +473,21 @@ class AutomationEdit:
 
     def current(self):
         self.guard()
-        self.stage = "Поле не вернуло выделение или курсор"
-        spans = self.provider.GetSelection()
+        self.stage = "Поле не вернуло выделение или активный курсор"
+        try:
+            spans = self.provider.GetSelection()
+        except Unavailable:
+            self.stage = "Выделено несколько фрагментов"
+            raise
         if len(spans) != 1:
             raise Unavailable()
         span = spans[0]
         self.stage = "Не подтверждено право редактирования"
         readonly = span.GetAttributeValue(self.pattern.IsReadOnlyAttribute)
-        if readonly == self.api.NotSupported:
+        unknown = (self.api.client.CheckNotSupported(readonly)
+                   if isinstance(self.api, NativeClient) and not isinstance(readonly, bool)
+                   else readonly == self.api.NotSupported)
+        if unknown:
             # Check the field's writable flag only. Never request the whole value.
             readonly = self.element.GetCurrentPattern(self.value_pattern).Current.IsReadOnly
         if readonly != False:
@@ -321,7 +528,8 @@ class AutomationEdit:
     def selection(self):
         if self.element is None:
             self.bind()
-        self.check()
+        else:
+            self.check()
         return self.pos
 
     def size(self):
@@ -353,6 +561,7 @@ class AutomationEdit:
                     or r.GetText(LIMIT + 1) != value):
                 raise Unavailable()
         self.check()
+        self.check_input()
         self.stage = "Не удалось выделить слово"
         r.Select()
         self.live, self.pos = r, span
@@ -364,19 +573,17 @@ class AutomationEdit:
         original = self.read(*expected)
         events = unicode_events(value)
         user = c.WinDLL("user32", use_last_error=True)
-        # A chord with an ordinary key can fire while Ctrl is still down.
-        for _ in range(80):
-            self.check()
-            if not any(user.GetAsyncKeyState(k) & 0x8000 for k in (16, 17, 18, 91, 92)):
-                break
-            time.sleep(.01)
-        else:
+        # The parent waited for release. Reject a new modifier instead of waiting.
+        if any(user.GetAsyncKeyState(k) & 0x8000 for k in (16, 17, 18, 91, 92)):
             raise Unavailable()
         active = self.current()
         if (self.pos != expected or not active.Compare(self.live)
                 or active.GetText(LIMIT + 1) != original):
             raise Unavailable()
-        self.check()
+        if self.d.focus() != self.target or time.monotonic() >= getattr(self, "expiry", float("inf")):
+            raise Unavailable()
+        self.check_input()
+        self.stamp = None  # the injected characters also advance the input timestamp
         self.stage = "Windows не приняла ввод"
         if user.SendInput(len(events), events, c.sizeof(Input)) != len(events):
             raise Unavailable()
@@ -391,6 +598,7 @@ class AutomationEdit:
             result.MoveEndpointByUnit(self.start, self.char, -len(value))
             if result.GetText(LIMIT + 1) == value:
                 self.live, self.pos = caret, (sum(expected), 0)
+                self.written = result
                 skip = self.old[0] - sum(expected)
                 if skip > 0:
                     suffix = caret.Clone()
@@ -401,6 +609,13 @@ class AutomationEdit:
                         raise Unavailable()
                 return
         raise Unavailable()
+
+
+    def restore_selection(self, span, value):
+        self.check()
+        if self.written.GetText(LIMIT + 1) == value:
+            self.check()
+            self.written.Select()
 
 
 class Keyboard(c.Structure):

@@ -75,13 +75,13 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.7.3"
+VERSION = "1.8"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
     "hotkey": ({"code": "KeyV", "mods": ["shift", "cmd"], "mac": 9, "win": 0x56, "label": "⇧⌘V"} if MAC else
                {"code": "KeyV", "mods": ["ctrl", "shift"], "mac": 9, "win": 0x56, "label": "Ctrl+Shift+V"}),
-    "correct_hotkey": None, "layout_hotkey": None, "layout_sound": False, "layout_indicator": False,
+    "correct_hotkey": None, "layout_hotkey": None, "layout_sound": False, "layout_indicator": False, "extended_edit": False,
     "position": "cursor",
     "save_text": True, "save_images": True, "save_files": True,
     "max_items": 200,
@@ -1372,7 +1372,7 @@ class UIController:
             "solid": WIN,
             "items": self.items_json(),
             "settings": self.settings,
-            "status": dict(read_status(), access=access_ok(), correction=self.layout.result, update=read_update().get("text", "")),
+            "status": dict(read_status(), access=access_ok(), correction=self.layout.result, **update_status()),
             "info": {"code": self.cfg.get("code", ""), "name": self.cfg.get("name", ""), "version": VERSION},
         }
 
@@ -1798,12 +1798,20 @@ class UIController:
             masks = {"cmd": Quartz.kCGEventFlagMaskCommand, "shift": Quartz.kCGEventFlagMaskShift,
                      "alt": Quartz.kCGEventFlagMaskAlternate, "ctrl": Quartz.kCGEventFlagMaskControl}
             modkeys = {55:"cmd",54:"cmd",56:"shift",60:"shift",58:"alt",61:"alt",59:"ctrl",62:"ctrl"}
+            mouse_origin = None
             def intercept(event_type, event):
+                nonlocal mouse_origin
                 if event_type == Quartz.kCGEventFlagsChanged:
                     code = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
                     name = modkeys.get(code)
                     if name:
                         down = bool(Quartz.CGEventGetFlags(event) & masks[name]) and code not in self.tap.down
+                        if down and not self.tap.down:
+                            mouse_origin = Quartz.CGEventGetLocation(event)
+                        if (not down and mouse_origin != Quartz.CGEventGetLocation(event)) or Quartz.CGEventSourceButtonState(
+                                Quartz.kCGEventSourceStateCombinedSessionState, Quartz.kCGMouseButtonLeft):
+                            self.tap.cancel()
+                            mouse_origin = None
                         modifier(code, name, down)
                     else:
                         self.tap.cancel()
@@ -1829,19 +1837,41 @@ class UIController:
             def down(vk):
                 return user32.GetAsyncKeyState(vk) & 0x8000
 
+            # A Ctrl/Shift mouse selection is not a modifier-only gesture.
+            from ctypes import wintypes
+            def pointer():
+                p = wintypes.POINT()
+                if not user32.GetCursorPos(ctypes.byref(p)):
+                    return None
+                return p.x, p.y
+
+            gesture_start = None
             held = set()  # only explicitly assigned chord keys; never typed text
             modkeys = {0x11:"ctrl",0xA2:"ctrl",0xA3:"ctrl",0x10:"shift",0xA0:"shift",0xA1:"shift",
                        0x12:"alt",0xA4:"alt",0xA5:"alt",0x5B:"win",0x5C:"win"}
             def win_filter(msg, data):
+                nonlocal gesture_start
                 vk = data.vkCode
                 if vk in modkeys:
-                    modifier(vk, modkeys[vk], msg in (0x0100, 0x0104))
-                    return True
+                    is_down = msg in (0x0100, 0x0104)
+                    if is_down and not self.tap.down:
+                        gesture_start = pointer()
+                    if (down(1) or down(2) or not gesture_start or
+                            (not is_down and pointer() != gesture_start)):
+                        gesture_start = None
+                        self.tap.cancel()
+                    modifier(vk, modkeys[vk], is_down)
+                    if gesture_start is None:
+                        self.tap.cancel()
+                    return False
                 if msg in (0x0100, 0x0104):
                     self.tap.cancel()
                 if msg in (0x0101, 0x0105):
                     held.discard(vk)
                 elif msg in (0x0100, 0x0104):
+                    if not any((self.settings.get(k) or {}).get("win") in (vk, 0xC0 if data.scanCode == 0x29 else vk)
+                               for k in ("hotkey", "correct_hotkey", "layout_hotkey")):
+                        return False
                     pressed = {m for m, on in (("ctrl", down(0x11)), ("shift", down(0x10)),
                                ("alt", down(0x12)), ("win", down(0x5B) or down(0x5C))) if on}
                     # Physical key left of 1, including layouts reporting a different VK.
@@ -1856,7 +1886,8 @@ class UIController:
                             held.add(vk)
                             self.layout.fire(action)
                         self.listener.suppress_event()
-                return True
+                # No pynput translation/callback is needed after filtering.
+                return False
 
             self.listener = keyboard.Listener(win32_event_filter=win_filter)
         self.listener.start()
@@ -1898,7 +1929,7 @@ class WebApi:
         return self._ctl.items_json()
 
     def get_status(self):
-        return dict(read_status(), access=access_ok(), correction=self._ctl.layout.result, update=read_update().get("text", ""))
+        return dict(read_status(), access=access_ok(), correction=self._ctl.layout.result, **update_status())
 
     def open_access(self):
         open_access_settings()
@@ -1935,6 +1966,14 @@ class WebApi:
 
     def check_update(self):
         request_update()
+        return True
+
+    def reply_update(self, token, action):
+        if action not in ("install", "later") or not token or token != (read_update().get("offer") or {}).get("id"):
+            return False
+        tmp = UPDATE_REPLY.with_suffix(".reply.tmp")
+        tmp.write_text(json.dumps({"id": token, "action": action}), encoding="utf-8")
+        os.replace(tmp, UPDATE_REPLY)
         return True
 
     def open_logs(self):
@@ -2057,6 +2096,14 @@ def run_ui():
                 conn.close()
             if cmd == "show":
                 threading.Thread(target=ctl.toggle, args=("history",), daemon=True).start()
+            elif cmd == "update":
+                if ctl.visible:
+                    try:
+                        window.evaluate_js("window.app.offer(" + json.dumps(update_status()["offer"]) + ")")
+                    except Exception:
+                        log.exception("Не удалось показать обновление")
+                else:
+                    threading.Thread(target=ctl.show, args=("update",), daemon=True).start()
             elif cmd == "settings":
                 threading.Thread(target=ctl.show, args=("settings",), daemon=True).start()
             elif cmd == "quit":
@@ -2200,6 +2247,7 @@ UPDATE_URL = os.environ.get("CLIPSYNC_UPDATE_URL",
 UPDATE_DELAY = float(os.environ.get("CLIPSYNC_UPDATE_DELAY", 60))   # первая проверка после запуска
 UPDATE_EVERY = 6 * 3600
 UPDATE_STATE = APP_DIR / "update.json"
+UPDATE_REPLY = APP_DIR / "update.reply"
 UPDATE_REQUEST = APP_DIR / "update.request"      # окно настроек просит основной процесс проверить сейчас
 
 
@@ -2216,6 +2264,11 @@ def read_update():
         return json.loads(UPDATE_STATE.read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+def update_status():
+    state = read_update()
+    return dict(update=state.get("text", ""), offer=state.get("offer"), busy=state.get("busy", False))
 
 
 def request_update():
@@ -2247,10 +2300,11 @@ def update_asset():
 
 
 class Updater:
-    """Сам проверяет новую версию, скачивает, сверяет контрольную сумму, ставит и перезапускает ClipSync."""
+    """Проверяет версию. Загрузка и установка только после подтверждения."""
 
     def __init__(self, before_exit):
         self.before_exit = before_exit
+        self.pending = None
 
     def start(self):
         if FROZEN:
@@ -2258,6 +2312,7 @@ class Updater:
 
     def _say(self, text, **extra):
         st = read_update()
+        st.update(offer=None, busy=False)
         st.update(extra, text=text, time=time.time())
         tmp = UPDATE_STATE.with_suffix(".tmp")
         tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
@@ -2268,11 +2323,14 @@ class Updater:
         next_check = time.time() + UPDATE_DELAY
         while True:
             time.sleep(1)
-            manual = UPDATE_REQUEST.exists()
-            if not manual and time.time() < next_check:
-                continue
-            next_check = time.time() + UPDATE_EVERY
             try:
+                if UPDATE_REPLY.exists():
+                    self.answer()
+                    continue
+                manual = UPDATE_REQUEST.exists()
+                if not manual and time.time() < next_check:
+                    continue
+                next_check = time.time() + UPDATE_EVERY
                 if manual:
                     UPDATE_REQUEST.unlink()
                 elif not get_settings(load_config()).get("auto_update", True):
@@ -2288,7 +2346,10 @@ class Updater:
         """Прошлый запуск закончился установкой — запоминаем, чем она закончилась."""
         try:
             UPDATE_REQUEST.unlink(missing_ok=True)
+            UPDATE_REPLY.unlink(missing_ok=True)
             st = read_update()
+            if st.get("offer") or st.get("busy"):
+                self._say("")
             if st.get("installing"):
                 ok = version_tuple(st["tried"]) <= version_tuple(VERSION)
                 log.info("обновление до %s: %s", st["tried"], "готово" if ok else "не установилось")
@@ -2299,17 +2360,23 @@ class Updater:
             log.exception("не удалось прочитать состояние обновления")
 
     def check(self, manual=False):
-        self._say("Проверяю…")
+        self.pending = None
+        self._say("Проверка обновлений…", busy=True)
         folder = APP_DIR / "update"
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True, exist_ok=True)
         fetch(UPDATE_URL + "/latest.json", folder / "latest.json")
         info = json.loads((folder / "latest.json").read_text(encoding="utf-8"))
         new = info["version"]
+        if not isinstance(new, str) or not re.fullmatch(r"[0-9]{1,6}(?:[.][0-9]{1,6}){1,3}", new):
+            raise UpdateError("Сервер вернул неверный номер версии")
         if version_tuple(new) <= version_tuple(VERSION):
             self._say("Установлена последняя версия")
             return
         st = read_update()
+        if not manual and st.get("deferred") == new and time.time() < st.get("remind_at", 0):
+            self._say("Доступна версия %s" % new)
+            return
         if not manual and st.get("tried") == new and time.time() - st.get("tried_at", 0) < 24 * 3600:
             self._say("Версия %s не установилась, попробую позже" % new)     # не перезапускаемся по кругу
             return
@@ -2317,13 +2384,36 @@ class Updater:
         want = (info.get("files") or {}).get(name)
         if not want:
             raise UpdateError("Для этого компьютера версии %s пока нет" % new)
-        self._say("Скачиваю %s…" % new)
+        if not isinstance(want, str) or not re.fullmatch("[0-9a-f]{64}", want):
+            raise UpdateError("Не удалось проверить данные обновления")
+        token = uuid.uuid4().hex
+        self.pending = (token, new, name, want)
+        self._say("Доступна версия %s" % new, offer={"version": new, "id": token})
+        send_ui("update")
+
+    def answer(self):
+        try:
+            reply = json.loads(UPDATE_REPLY.read_text(encoding="utf-8"))
+        finally:
+            UPDATE_REPLY.unlink(missing_ok=True)
+        if not self.pending or not isinstance(reply, dict) or reply.get("id") != self.pending[0]:
+            return
+        _, new, name, want = self.pending
+        if reply.get("action") == "later":
+            self.pending = None
+            self._say("Доступна версия %s" % new, deferred=new, remind_at=time.time()+86400)
+            return
+        if reply.get("action") != "install":
+            return
+        self.pending = None
+        folder = APP_DIR / "update"
+        self._say("Загрузка версии %s…" % new, busy=True)
         log.info("обновление: %s → %s", VERSION, new)
         file = folder / name
         fetch(UPDATE_URL + "/" + name, file)
         if hashlib.sha256(file.read_bytes()).hexdigest() != want:
             raise UpdateError("Файл обновления скачался с ошибкой, попробую позже")
-        self._say("Устанавливаю %s…" % new, tried=new, tried_at=time.time())
+        self._say("Установка версии %s…" % new, busy=True, tried=new, tried_at=time.time())
         if MAC:
             self._install_mac(file, folder)
         else:
@@ -2471,7 +2561,9 @@ def run_tray(sync, ui, first_run=False):
         if new != badge:
             badge = new
             paint()
-        return .04 if sync.settings.get("layout_sound") else .35 if sync.settings.get("layout_indicator") else 1.5
+        if sync.settings.get("layout_sound"):
+            return .08 if WIN else .04
+        return .35 if sync.settings.get("layout_indicator") else 1.5
 
     def on_ready(ic):
         ic.visible = True
@@ -2609,4 +2701,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if WIN:
+        from multiprocessing import freeze_support
+        freeze_support()
     main()

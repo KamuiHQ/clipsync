@@ -50,6 +50,11 @@ class Text:
         self.writes += 1
 
 
+def stall_with_pipe(sender):
+    import time
+    time.sleep(15)
+
+
 class Features(unittest.TestCase):
     def test_mac_selection_needs_no_range_write_or_parameterized_read(self):
         d = Mock()
@@ -230,13 +235,12 @@ class Features(unittest.TestCase):
                     e = Windows.capture(d)
                     e.connect = connect
                     with patch.object(ctypes, "WinDLL", create=True) as dll:
-                        dll.return_value.GetAsyncKeyState.side_effect = [0x8000] + [0]*20
+                        dll.return_value.GetAsyncKeyState.return_value = 0
                         dll.return_value.SendInput.side_effect = send
                         self.assertTrue(correction(e))
                     self.assertEqual(field.text, out)
                     self.assertEqual(field.writes, 1)
-                    if span is None:
-                        self.assertEqual(field.span, (len(out), 0))
+                    self.assertEqual(field.span, span or (len(out), 0))
 
     def test_content_process_requires_actual_window(self):
         from layout_windows import AutomationEdit
@@ -380,6 +384,193 @@ class Features(unittest.TestCase):
             controller.layout.fire.assert_called_with("correct_hotkey")
             callback(0x100, SimpleNamespace(vkCode=222, scanCode=0x28))
             self.assertEqual(controller.layout.fire.call_count, 2)
+
+    def test_mixed_selection_roundtrip(self):
+        e = Text("🪴 Ghbdtn, Руддщ! абв", (3, 14))
+        self.assertTrue(correction(e))
+        self.assertEqual(e.text, "🪴 Привет, Hello! абв")
+        self.assertEqual(e.span, (3, 14))
+        self.assertTrue(correction(e))
+        self.assertEqual(e.text, "🪴 Ghbdtn, Руддщ! абв")
+        self.assertEqual(e.span, (3, 14))
+
+    def test_mac_restores_selected_range_not_new_cursor(self):
+        from layout_macos import Editor
+        for changed in (False, True):
+            field = Text("до ghbdtn после", (3, 6))
+            e = Editor(Mock(), 1, 2, Mock())
+            e.selection, e.select, e.read = field.selection, field.select, field.read
+            e.require_write = Mock()
+            def replace(span, value):
+                field.replace(span, value)
+                if changed:
+                    field.select((0, 2))
+            e.replace = replace
+            self.assertTrue(correction(e))
+            self.assertEqual(field.text, "до привет после")
+            self.assertEqual(field.span, (0, 2) if changed else (3, 6))
+            self.assertEqual(field.writes, 1)
+
+    def test_mac_changed_mouse_or_keys_abort_before_read(self):
+        e = Editor(Mock(), 1, 2, Mock())
+        e.stamp = (1, 2, 3)
+        e.d.input_stamp.return_value = (1, 3, 3)
+        with self.assertRaises(Unavailable):
+            e.guard()
+        e.d.get.assert_not_called()
+
+    def test_win_empty_selection_retries_then_uses_only_active_caret(self):
+        from layout_windows import NativeRanges
+        p, v2, caret = Mock(), Mock(), Mock()
+        empty, one = Mock(Length=0), Mock(Length=1)
+        p.GetSelection.side_effect = [empty, one]
+        r = NativeRanges(p, v2)
+        self.assertEqual(r.GetSelection(), [one.GetElement.return_value])
+        v2.GetCaretRange.assert_not_called()
+        p.GetSelection.side_effect = None
+        p.GetSelection.return_value = empty
+        for active, ends, ok in ((True,0,True), (True,1,False), (False,0,False)):
+            v2.GetCaretRange.return_value = (active, caret)
+            caret.CompareEndpoints.return_value = ends
+            self.assertEqual(r.GetSelection(), [caret] if ok else [])
+        p.GetSelection.return_value = Mock(Length=2)
+        v2.reset_mock()
+        with self.assertRaises(Unavailable):
+            r.GetSelection()
+        v2.GetCaretRange.assert_not_called()
+
+    def test_win_new_input_cancels(self):
+        from layout_windows import AutomationEdit
+        d = Mock()
+        e = AutomationEdit(d, (1,2,3,3))
+        e.stamp = 300
+        d.input_tick.return_value = 301
+        with self.assertRaises(Unavailable):
+            e.guard()
+        d.focus.assert_not_called()
+
+    def test_worker_timeout_reaps_stalled_process(self):
+        import multiprocessing as mp
+        from layout_windows import isolated_correction
+        context = mp.get_context("spawn")
+        proxy = Mock(wraps=context)
+        def stall(**kwargs):
+            return context.Process(target=stall_with_pipe, args=(kwargs["args"][0],), daemon=True)
+        proxy.Process.side_effect = stall
+        before = {p.pid for p in mp.active_children()}
+        result, sound = isolated_correction((1,2,3,3), 1, timeout=.1, context=proxy)
+        self.assertIn("вовремя", result)
+        self.assertIsNone(sound)
+        self.assertEqual({p.pid for p in mp.active_children()} - before, set())
+
+    def test_extended_fields_opt_in(self):
+        from layout_windows import Windows, AutomationEdit
+        d = Mock()
+        target = d.focus.return_value = (1,2,3,3)
+        d.capture.return_value = AutomationEdit(d, target)
+        with patch("layout_windows.isolated_correction") as worker:
+            self.assertIsNone(Windows.correct(d, target, 112)[1])
+            worker.assert_not_called()
+
+    def test_win_no_duplicate_work_or_hook_wait(self):
+        import threading
+        ready, proceed = threading.Event(), threading.Event()
+        rt = LayoutRuntime(lambda: {"correct_hotkey": {"win": -1}}, "win")
+        d = rt.driver = Mock()
+        d.focus.return_value = (1,2,3,3)
+        def blocking(*args):
+            ready.set()
+            proceed.wait(2)
+            return "ok", None
+        d.correct.side_effect = blocking
+        rt.fire("correct_hotkey")
+        self.assertTrue(ready.wait(1))
+        for _ in range(100):
+            rt.fire("correct_hotkey")
+        proceed.set()
+        self.assertTrue(rt.lock.acquire(timeout=1))
+        rt.lock.release()
+        self.assertEqual(d.correct.call_count, 1)
+        d.capture.assert_not_called()
+        self.assertEqual(rt.result, "ok")
+
+    def test_win_drag_is_not_modifier_tap(self):
+        from types import SimpleNamespace
+        from layout_tools import ModifierTap
+        import ctypes
+        controller = app.UIController.__new__(app.UIController)
+        controller.tap = ModifierTap()
+        controller.recording = False
+        controller.settings = {"correct_hotkey": dict(code="Modifiers", mods=["shift"], win=-1, mac=-1)}
+        controller.layout = Mock()
+        keyboard = Mock()
+        with (patch.object(app, "MAC", False),
+              patch.dict(sys.modules, {"pynput": SimpleNamespace(keyboard=keyboard)}),
+              patch.object(ctypes, "windll", create=True) as dll):
+            pos = iter((10, 70, 90, 90))
+            dll.user32.GetCursorPos.side_effect = lambda ref: setattr(ref._obj, "x", next(pos)) or 1
+            dll.user32.GetAsyncKeyState.return_value = 0
+            controller.start_hotkey(Mock())
+            callback = keyboard.Listener.call_args.kwargs["win32_event_filter"]
+            for count in (0,1):
+                for msg in (0x100,0x101):
+                    callback(msg, SimpleNamespace(vkCode=0xA0))
+                self.assertEqual(controller.layout.fire.call_count, count)
+
+    def test_windows_native_provider_without_dotnet(self):
+        from layout_windows import AutomationEdit
+        from types import SimpleNamespace
+        host = (10, 20, 30, 30)
+        d, client, raw, pattern, span = [Mock() for _ in range(5)]
+        d.focus.return_value = host
+        client.GetFocusedElement.return_value = raw
+        client.CompareElements.side_effect = lambda a,b: a is b
+        raw.CurrentProcessId = 30
+        raw.CurrentHasKeyboardFocus = raw.CurrentIsEnabled = True
+        raw.CurrentIsPassword = False
+        raw.CurrentControlType = 50004
+        text = Mock()
+        raw.GetCurrentPattern.side_effect = lambda kind: text if kind == 10014 else None
+        text.QueryInterface.return_value = pattern
+        arr = Mock(Length=1)
+        arr.GetElement.return_value = span
+        pattern.GetSelection.return_value = arr
+        span.GetAttributeValue.return_value = False
+        uia = SimpleNamespace(CUIAutomation=object(), IUIAutomation=object(),
+                              IUIAutomationTextPattern=object())
+        modules = {"comtypes": SimpleNamespace(COMError=OSError),
+                   "comtypes.client": SimpleNamespace(CreateObject=lambda *a, **kw: client, GetModule=Mock()),
+                   "comtypes.gen": SimpleNamespace(UIAutomationClient=uia)}
+        with patch.dict(sys.modules, modules):
+            editor = AutomationEdit(d,host)
+            editor.connect()
+            self.assertIs(editor.current(), span)
+            span.GetAttributeValue.assert_called_once_with(40015)
+            raw.CurrentIsPassword = True
+            with self.assertRaises(Unavailable):
+                editor.current()
+            self.assertEqual(pattern.GetSelection.call_count, 1)
+
+    def test_windows_ordinary_typing_never_queries_editor(self):
+        from types import SimpleNamespace
+        from layout_tools import ModifierTap
+        import ctypes
+        c = app.UIController.__new__(app.UIController)
+        c.tap, c.recording, c.layout = ModifierTap(), False, Mock()
+        c.settings = {"correct_hotkey": dict(code="Backquote", mods=["ctrl"], win=192, mac=50)}
+        keyboard = Mock()
+        with (patch.object(app, "MAC", False),
+              patch.dict(sys.modules, {"pynput": SimpleNamespace(keyboard=keyboard)}),
+              patch.object(ctypes, "windll", create=True) as dll):
+            c.start_hotkey(Mock())
+            callback = keyboard.Listener.call_args.kwargs["win32_event_filter"]
+            key = SimpleNamespace(vkCode=65, scanCode=30)
+            for _ in range(10000):
+                callback(0x100, key)
+                callback(0x101, key)
+            dll.user32.GetAsyncKeyState.assert_not_called()
+            c.layout.fire.assert_not_called()
+            c.layout.backend.assert_not_called()
 
     def test_message(self):
         self.assertEqual(
