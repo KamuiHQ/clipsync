@@ -5,7 +5,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import os
 import time
-from layout_tools import LIMIT, LOOKBACK, Unavailable, sound_file, units, correction
+from layout_tools import LIMIT, LOOKBACK, Unavailable, sound_file, units, correction, EditCancellation
 
 
 class GUI(c.Structure):
@@ -14,10 +14,6 @@ class GUI(c.Structure):
         + [(k, w.HWND) for k in ("active", "focus", "capture", "menu", "move", "caret")]
         + [("rect", w.RECT)]
     )
-
-
-class LastInput(c.Structure):
-    _fields_ = [("size", w.UINT), ("tick", w.DWORD)]
 
 
 class Windows:
@@ -29,7 +25,6 @@ class Windows:
             fn.restype, fn.argtypes = out, args
             return fn
 
-        self.input_info = f("GetLastInputInfo", w.BOOL, c.POINTER(LastInput))
         self.key_state = f("GetAsyncKeyState", c.c_short, c.c_int)
         self.foreground = f("GetForegroundWindow", w.HWND)
         self.thread = f("GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
@@ -121,15 +116,14 @@ class Windows:
         )
 
 
-    def input_tick(self):
-        stamp = LastInput(c.sizeof(LastInput), 0)
-        if not self.input_info(c.byref(stamp)):
-            raise Unavailable()
-        return stamp.tick
+    def mouse_down(self):
+        return any(self.key_state(vk) & 0x8000 for vk in (1, 2, 4, 5, 6))
 
-    def correct(self, target, assigned_key, extended=False):
+    def correct(self, target, assigned_key, extended=False, cancelled=None):
         """Called outside the hook. A stalled provider must not stall future shortcuts."""
-        if self.focus() != target:
+        if cancelled is None:
+            cancelled = EditCancellation()
+        if cancelled() or self.mouse_down() or self.focus() != target:
             raise Unavailable()
         editor = self.capture()
         if editor.target != target:
@@ -137,11 +131,13 @@ class Windows:
         if isinstance(editor, AutomationEdit):
             if not extended:
                 return "Для этого поля нужна поддержка Windows UI Automation", None
-            # Wait for the actual chord to be released before taking a timestamp.
+            # A suppressed key may not appear in GetAsyncKeyState.
             keys = [16, 17, 18, 91, 92]
             if assigned_key > 0:
                 keys.append(assigned_key)
             for _ in range(80):
+                if cancelled() or self.mouse_down():
+                    return "Нажата другая клавиша или кнопка мыши", None
                 if not any(self.key_state(vk) & 0x8000 for vk in keys):
                     break
                 time.sleep(.01)
@@ -149,7 +145,8 @@ class Windows:
                 return "Отпусти клавиши и повтори", None
             if self.focus() != target or self.key_state(1) & 0x8000:
                 raise Unavailable()
-            return isolated_correction(target, self.input_tick())
+            return isolated_correction(target, cancelled, self.mouse_down)
+        editor.cancelled = cancelled
         return apply_correction(editor)
 
 
@@ -165,7 +162,7 @@ def apply_correction(editor):
         editor.close()
 
 
-def _uia_worker(sender, target, stamp, expiry):
+def _uia_worker(sender, target, stop, expiry):
     # One short-lived COM client per explicit correction. No text crosses IPC.
     try:
         import sys
@@ -175,7 +172,7 @@ def _uia_worker(sender, target, stamp, expiry):
             return
         editor = AutomationEdit(driver, target)
         editor.expiry = expiry
-        editor.stamp = stamp
+        editor.stop = stop
         sender.send(apply_correction(editor))
     except Exception:
         pass
@@ -183,17 +180,21 @@ def _uia_worker(sender, target, stamp, expiry):
         sender.close()
 
 
-def isolated_correction(target, stamp, timeout=2.5, context=None):
+def isolated_correction(target, cancelled, mouse_down, timeout=2.5, context=None):
     import multiprocessing
     ctx = context or multiprocessing.get_context("spawn")
     with _pipe(ctx) as (receiver, sender):
         expiry = time.monotonic() + timeout
-        proc = ctx.Process(target=_uia_worker, args=(sender, target, stamp, expiry), daemon=True)
+        stop = cancelled.share(ctx)
+        proc = ctx.Process(target=_uia_worker, args=(sender, target, stop, expiry), daemon=True)
         proc.start()
         try:
             sender.close()
-            if not receiver.poll(max(0, expiry - time.monotonic())):
-                return "Редактор не ответил вовремя", None
+            while not receiver.poll(.008):
+                if mouse_down():
+                    stop.value = 1
+                if time.monotonic() >= expiry:
+                    return "Редактор не ответил вовремя", None
             try:
                 return receiver.recv()
             except EOFError:
@@ -235,6 +236,8 @@ class Edit:
 
     def guard(self):
         d = self.d
+        if hasattr(self, "cancelled") and (self.cancelled() or d.mouse_down()):
+            raise Unavailable()
         if d.focus() != self.target or not d.unicode(self.h) or not d.enabled(self.h):
             raise Unavailable()
         name = c.create_unicode_buffer(64)
@@ -444,8 +447,9 @@ class AutomationEdit:
         return False
 
     def check_input(self):
-        if getattr(self, "stamp", None) is not None and self.d.input_tick() != self.stamp:
-            self.stage = "Ввод изменился, исправление отменено"
+        stop = getattr(self, "stop", None)
+        if stop is not None and (stop.value or self.d.mouse_down()):
+            self.stage = "Нажата другая клавиша или кнопка мыши"
             raise Unavailable()
 
     def guard(self):
@@ -583,7 +587,6 @@ class AutomationEdit:
         if self.d.focus() != self.target or time.monotonic() >= getattr(self, "expiry", float("inf")):
             raise Unavailable()
         self.check_input()
-        self.stamp = None  # the injected characters also advance the input timestamp
         self.stage = "Windows не приняла ввод"
         if user.SendInput(len(events), events, c.sizeof(Input)) != len(events):
             raise Unavailable()

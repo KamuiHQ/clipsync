@@ -75,7 +75,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.8"
+VERSION = "1.8.1"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -1852,6 +1852,11 @@ class UIController:
             def win_filter(msg, data):
                 nonlocal gesture_start
                 vk = data.vkCode
+                # Ignore releases and our own Unicode output (VK_PACKET).
+                pending = self.layout.cancel_edit
+                if (pending is not None and msg in (0x0100, 0x0104) and vk not in held
+                        and not (vk == 0xE7 and getattr(data, "flags", 0) & 0x10)):
+                    pending.set()
                 if vk in modkeys:
                     is_down = msg in (0x0100, 0x0104)
                     if is_down and not self.tap.down:

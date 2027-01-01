@@ -215,11 +215,33 @@ def native_action(s, platform, code, pressed):
     return None
 
 
+class EditCancellation:
+    """A per-operation flag. Allocate shared memory outside the keyboard hook."""
+    def __init__(self):
+        self.pressed = False
+        self.shared = None
+
+    def set(self):
+        self.pressed = True
+        if self.shared is not None:
+            self.shared.value = 1
+
+    def share(self, ctx):
+        self.shared = ctx.RawValue("b", 0)
+        if self.pressed:
+            self.shared.value = 1
+        return self.shared
+
+    def __call__(self):
+        return self.pressed
+
+
 class LayoutRuntime:
     def __init__(self, settings, platform):
         self.settings, self.platform = settings, platform
         self.driver = self.last = None
         self.result = ""
+        self.cancel_edit = None
         self.lock = threading.Lock()
 
     def backend(self):
@@ -277,18 +299,21 @@ class LayoutRuntime:
             else:
                 if self.platform == "win":
                     # No messages to foreign editors or COM calls on the keyboard hook.
+                    cancelled = EditCancellation()
+                    self.cancel_edit = cancelled
                     target = d.focus()
                     binding = self.settings().get(key)
                     self.result = "Проверяю поле…"
                     def run_windows():
                         try:
                             if binding and self.settings().get(key) == binding:
-                                self.result, sound = d.correct(target, binding["win"], self.settings().get("extended_edit", False))
+                                self.result, sound = d.correct(target, binding["win"], self.settings().get("extended_edit", False), cancelled)
                                 if sound and self.settings().get("layout_sound"):
                                     d.play(sound)
                         except Exception:
                             self.result = "Поле недоступно или фокус изменился"
                         finally:
+                            self.cancel_edit = None
                             self.lock.release()
                     threading.Thread(target=run_windows, daemon=True).start()
                     return
@@ -329,6 +354,7 @@ class LayoutRuntime:
 
                 callAfter(launch)
         except Exception:
+            self.cancel_edit = None
             self.lock.release()
 
     def tick(self):

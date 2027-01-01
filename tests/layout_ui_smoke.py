@@ -68,16 +68,17 @@ def run(page, os_name):
             page.locator("[data-unbind="+binding+"_hotkey]").click()
             page.wait_for_timeout(100)
         if os_name == "win":
-            for mod in ("ctrl", "shift"):
-                page.locator(f"[data-single={mod}]").click()
-                page.wait_for_timeout(150)
-                assert ctl.settings["correct_hotkey"]["mods"] == [mod]
-            page.locator("#ctrlYo").click()
-            page.wait_for_function("document.getElementById('correctKey').textContent === 'Ctrl+Ё'")
+            assert not page.locator("[data-single], #ctrlYo").count()
+            page.locator("#correctKey").click()
+            page.keyboard.press("Shift")
+            page.wait_for_function("document.getElementById('correctKey').textContent === 'Shift'")
             page.wait_for_timeout(150)
-            assert ctl.settings["correct_hotkey"]["win"] == 192
+            assert ctl.settings["correct_hotkey"]["mods"] == ["shift"]
             page.locator("[data-unbind=correct_hotkey]").click()
-            page.wait_for_timeout(100)
+            page.evaluate('app.setStatus({correction:"Текст исправлен"})')
+            assert "Текст исправлен" in page.locator("#correctionState").inner_text()
+            page.evaluate('app.setStatus({correction:""})')
+            assert not page.locator("#correctionState").inner_text()
         for key in ("layout_sound", "layout_indicator"):
             page.locator("label.switch:has(input[data-k=" + key + "])").click()
         page.wait_for_timeout(120)

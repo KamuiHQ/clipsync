@@ -8,7 +8,7 @@ from contextlib import nullcontext
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import clipsync as app
 from layout_tools import (
-    LayoutRuntime,
+    LayoutRuntime, EditCancellation,
     Unavailable,
     correction,
     converted,
@@ -48,6 +48,11 @@ class Text:
         ).decode("utf-16-le")
         self.span = (span[0] + units(value), 0)
         self.writes += 1
+
+
+def observe_cancel(sender, target, stop, expiry):
+    sender.send(("cancelled" if stop.value else "missed", None))
+    sender.close()
 
 
 def stall_with_pipe(sender):
@@ -443,11 +448,36 @@ class Features(unittest.TestCase):
         from layout_windows import AutomationEdit
         d = Mock()
         e = AutomationEdit(d, (1,2,3,3))
-        e.stamp = 300
-        d.input_tick.return_value = 301
+        e.stop = Mock(value=0)
+        d.mouse_down.return_value = False
+        d.input_tick.side_effect = [300, 301]
+        e.check_input()
+        e.check_input()
+        d.input_tick.assert_not_called()
+        d.mouse_down.return_value = True
+        with self.assertRaises(Unavailable):
+            e.check_input()
+        d.mouse_down.return_value = False
+        e.stop.value = 1
         with self.assertRaises(Unavailable):
             e.guard()
         d.focus.assert_not_called()
+
+    def test_worker_receives_cancel_during_startup(self):
+        from layout_windows import isolated_correction
+        import multiprocessing as mp
+        ctx = mp.get_context("spawn")
+        for early in (True, False):
+            signal = EditCancellation()
+            if early:
+                signal.set()
+            proxy = Mock(wraps=ctx)
+            def create(**kwargs):
+                signal.set()
+                return ctx.Process(target=observe_cancel, args=kwargs["args"], daemon=True)
+            proxy.Process.side_effect = create
+            self.assertEqual(isolated_correction((1,2,3,3), signal, lambda: False,
+                                                 context=proxy), ("cancelled", None))
 
     def test_worker_timeout_reaps_stalled_process(self):
         import multiprocessing as mp
@@ -458,7 +488,7 @@ class Features(unittest.TestCase):
             return context.Process(target=stall_with_pipe, args=(kwargs["args"][0],), daemon=True)
         proxy.Process.side_effect = stall
         before = {p.pid for p in mp.active_children()}
-        result, sound = isolated_correction((1,2,3,3), 1, timeout=.1, context=proxy)
+        result, sound = isolated_correction((1,2,3,3), EditCancellation(), lambda: False, timeout=.1, context=proxy)
         self.assertIn("вовремя", result)
         self.assertIsNone(sound)
         self.assertEqual({p.pid for p in mp.active_children()} - before, set())
@@ -467,6 +497,7 @@ class Features(unittest.TestCase):
         from layout_windows import Windows, AutomationEdit
         d = Mock()
         target = d.focus.return_value = (1,2,3,3)
+        d.mouse_down.return_value = False
         d.capture.return_value = AutomationEdit(d, target)
         with patch("layout_windows.isolated_correction") as worker:
             self.assertIsNone(Windows.correct(d, target, 112)[1])
@@ -564,7 +595,15 @@ class Features(unittest.TestCase):
               patch.object(ctypes, "windll", create=True) as dll):
             c.start_hotkey(Mock())
             callback = keyboard.Listener.call_args.kwargs["win32_event_filter"]
+            import threading
+            pending = c.layout.cancel_edit = threading.Event()
+            callback(0x101, SimpleNamespace(vkCode=192, scanCode=41))
+            callback(0x100, SimpleNamespace(vkCode=231, scanCode=20, flags=16))
+            self.assertFalse(pending.is_set())
             key = SimpleNamespace(vkCode=65, scanCode=30)
+            callback(0x100, key)
+            self.assertTrue(pending.is_set())
+            c.layout.cancel_edit = None
             for _ in range(10000):
                 callback(0x100, key)
                 callback(0x101, key)

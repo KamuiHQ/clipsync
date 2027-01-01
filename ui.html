@@ -274,7 +274,8 @@ let recording = false;
 let recordingKey = "hotkey";
 const bindingIds = {hotkey: "hotkeyBtn", correct_hotkey: "correctKey", layout_hotkey: "layoutKey"};
 function bindingRow(k, label, hint) {
-  return `<div class="opt"><div class="label">${label}<span class="hint">${hint}</span></div>
+  return `<div class="opt"><div class="label">${label}<span class="hint">${hint}</span>
+    ${OS === "win" && k === "correct_hotkey" ? '<span class="hint" id="correctionState" role="status"></span>' : ""}</div>
     <button class="btn hk" id="${bindingIds[k]}" data-bind="${k}">${esc(S[k] ? hotkeyLabel(S[k]) : "Назначить")}</button>
     ${S[k] ? `<button class="btn" data-unbind="${k}" aria-label="Убрать сочетание">Снять</button>` : ""}</div>`;
 }
@@ -300,16 +301,6 @@ function releaseHotkey(e) {
     toast("Попробуй Ctrl или пару клавиш, например Ctrl + Shift"); return;
   }
   finishHotkey({code:"Modifiers", mods, mac:-1, win:-1});
-}
-function assignSingle(mod) {
-  if (recording) stopRecording();
-  recordingKey = "correct_hotkey";
-  finishHotkey({code:"Modifiers", mods:[mod], mac:-1, win:-1});
-}
-function assignCtrlYo() {
-  if (recording) stopRecording();
-  recordingKey = "correct_hotkey";
-  finishHotkey({code:"Backquote", mods:["ctrl"], mac:50, win:192});
 }
 function recordHotkey(e) {
   e.preventDefault(); e.stopPropagation();
@@ -362,7 +353,7 @@ function startRecording(key = "hotkey") {
   recordingKey = key;
   recording = true;
   const btn = $(bindingIds[recordingKey]);
-  btn.classList.add("rec"); btn.textContent = "Нажми сочетание…";
+  btn.classList.add("rec"); btn.textContent = "Нажмите клавиши…";
   if (api()) api().set_recording(true);
   document.addEventListener("keydown", recordHotkey, true);
   document.addEventListener("keyup", releaseHotkey, true);
@@ -474,7 +465,7 @@ function reload() { if (api()) api().get_items().then(r => { items = r; render(t
 function setStatus(st) {
   status = st;
   const result = $("correctionState");
-  if (result && st.correction) result.textContent = st.correction;
+  if (result) result.textContent = st.correction ? "Последняя попытка. " + st.correction : "";
   $("accessBanner").hidden = st.access !== false;
   $("dot").className = "dot" + (st.paused ? " paused" : st.online ? " on" : "");
   $("statusText").textContent = st.paused ? "Пауза" : st.online ? st.label : "Нет связи";
@@ -520,8 +511,7 @@ function renderSettings() {
 
     <div class="group-title">Раскладка RU / EN</div>
     <div class="card">
-      ${bindingRow("correct_hotkey", "Исправить набранный текст", "Меняет раскладку выделенного текста или слова перед курсором. Например, Ghbdtn → Привет")}
-      ${OS === "win" ? `<div class="opt"><div class="label">Клавиши для исправления<span class="hint" id="correctionState">${esc(status.correction || "")}</span></div><button class="btn" data-single="ctrl">Ctrl</button><button class="btn" data-single="shift">Shift</button><button class="btn" id="ctrlYo">Ctrl+Ё</button></div>` : ""}
+      ${bindingRow("correct_hotkey", "Исправить набранный текст", "Исправляет выделение или слово перед курсором. Например, Ghbdtn → Привет")}
       ${OS === "win" ? sw("extended_edit", "Исправление текста в браузерах и других приложениях", "По горячей клавише ClipSync запрашивает текст через Windows UI Automation. Работает не во всех полях") : ""}
       ${bindingRow("layout_hotkey", "Сменить язык ввода", "Переключает русский и английский. Набранный текст остаётся без изменений")}
       ${sw("layout_sound", "Звук при смене языка и исправлении текста")}
@@ -581,6 +571,8 @@ function renderSettings() {
         <button class="btn" id="logsBtn">Открыть</button></div>
     </div>
     <div class="version">ClipSync ${esc(info.version || "")}</div>`;
+  const result = $("correctionState");
+  if (result && status.correction) result.textContent = "Последняя попытка. " + status.correction;
 }
 function save(patch) {
   Object.assign(S, patch);
@@ -615,8 +607,6 @@ $("settings").addEventListener("click", e => {
     else { e.target.dataset.sure = 1; e.target.textContent = "Точно очистить?"; }
     return;
   }
-  if (e.target.dataset.single) { assignSingle(e.target.dataset.single); return; }
-  if (e.target.id === "ctrlYo") { assignCtrlYo(); return; }
   if (e.target.dataset.bind) {
     const k = e.target.dataset.bind;
     if (recording) { const old = recordingKey; stopRecording(); if (old === k) return; }

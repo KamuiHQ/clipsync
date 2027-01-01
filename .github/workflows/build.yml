@@ -198,7 +198,7 @@ jobs:
             --notes "Mac: открой .dmg и перетащи ClipSync в «Программы». Windows: запусти ClipSync-Setup.exe." \
             $( [[ "$TAG" == latest ]] && echo --prerelease )
           VERSION=$(python3 -c 'import json; print(json.load(open("out/latest.json"))["version"])')
-          if [[ "$TAG" == latest && "$VERSION" == 1.8 ]] && ! gh release view v1.8 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create v1.8 out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "ClipSync 1.8" --notes "Подтверждение перед загрузкой обновлений, новые подсказки и исправления раскладки RU/EN. На Windows поддержка дополнительных полей через UI Automation включается отдельно в настройках."
+          if [[ "$TAG" == latest && "$VERSION" == 1.8.1 ]] && ! gh release view v1.8.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create v1.8.1 out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "ClipSync 1.8.1" --notes "Windows. Движение мыши и отпускание горячей клавиши больше не отменяют исправление раскладки. Для назначения Ctrl, Shift или Ctrl+Ё используйте кнопку рядом с «Исправить набранный текст». Убрана дублирующая строка настроек."
           fi
