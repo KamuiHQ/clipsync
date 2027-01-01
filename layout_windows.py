@@ -1,6 +1,6 @@
 """Foreground editing via Win32 controls or Windows UI Automation."""
 
-from contextlib import contextmanager
+import re
 import ctypes as c
 from ctypes import wintypes as w
 import os
@@ -18,6 +18,7 @@ class GUI(c.Structure):
 
 class Windows:
     def __init__(self):
+        self.worker = None
         dll = c.WinDLL("user32", use_last_error=True)
 
         def f(n, out, *args):
@@ -106,6 +107,19 @@ class Windows:
                     self.post(initial[0], 0x0050, 0, handle)
                 return
 
+    def follow_word(self, target, value):
+        # Choose the destination explicitly. Ctrl+Shift may already have switched it.
+        desired = "RU" if re.search("[А-Яа-яЁё]", value) else "EN" if re.search("[A-Za-z]", value) else None
+        if not desired:
+            return
+        try:
+            state = self.sound_state()
+            if (state and state[0] == target[0] and state[2] in ("RU", "EN")
+                    and state[2] != desired and self.focus() == target):
+                self.switch(state)
+        except Exception:
+            pass  # the text has already been committed, never replay it
+
     @staticmethod
     def play(name="switch"):
         import winsound
@@ -145,7 +159,9 @@ class Windows:
                 return "Отпусти клавиши и повтори", None
             if self.focus() != target or self.key_state(1) & 0x8000:
                 raise Unavailable()
-            return isolated_correction(target, cancelled, self.mouse_down)
+            if self.worker is None:
+                self.worker = EditWorker()
+            return self.worker.run(target, cancelled, self.mouse_down)
         editor.cancelled = cancelled
         return apply_correction(editor)
 
@@ -162,60 +178,87 @@ def apply_correction(editor):
         editor.close()
 
 
-def _uia_worker(sender, target, stop, expiry):
-    # One short-lived COM client per explicit correction. No text crosses IPC.
+def _uia_worker(channel, stop):
+    """Retain imports only. A fresh editor is bound for each explicit request."""
+    import sys
+    sys.coinit_flags = 0
     try:
-        import sys
-        sys.coinit_flags = 0  # COINIT_MULTITHREADED, before importing comtypes
         driver = Windows()
-        if time.monotonic() >= expiry or driver.focus() != target:
-            return
-        editor = AutomationEdit(driver, target)
-        editor.expiry = expiry
-        editor.stop = stop
-        sender.send(apply_correction(editor))
-    except Exception:
+        while channel.poll(45):
+            target, expiry = channel.recv()
+            result = ("Поле сменилось или недоступно", None)
+            try:
+                if not stop.value and time.monotonic() < expiry and driver.focus() == target:
+                    editor = AutomationEdit(driver, target)
+                    editor.expiry, editor.stop = expiry, stop
+                    result = apply_correction(editor)
+                    del editor
+            except Exception:
+                pass
+            channel.send(result)
+    except (EOFError, OSError):
         pass
     finally:
-        sender.close()
+        channel.close()
 
 
-def isolated_correction(target, cancelled, mouse_down, timeout=2.5, context=None):
-    import multiprocessing
-    ctx = context or multiprocessing.get_context("spawn")
-    with _pipe(ctx) as (receiver, sender):
+class EditWorker:
+    """One serial caller under LayoutRuntime.lock. No typed text in IPC."""
+    def __init__(self, context=None):
+        import multiprocessing
+        self.ctx = context or multiprocessing.get_context("spawn")
+        self.proc = None
+        self.last = 0
+
+    def close(self):
+        if self.proc is None:
+            return
+        self.channel.close()
+        proc, self.proc = self.proc, None
+        proc.join(.08)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(.25)
+        if not proc.is_alive():
+            proc.close()
+
+    def run(self, target, cancelled, mouse_down, timeout=2.5):
         expiry = time.monotonic() + timeout
-        stop = cancelled.share(ctx)
-        proc = ctx.Process(target=_uia_worker, args=(sender, target, stop, expiry), daemon=True)
-        proc.start()
-        try:
-            sender.close()
-            while not receiver.poll(.008):
-                if mouse_down():
-                    stop.value = 1
-                if time.monotonic() >= expiry:
-                    return "Редактор не ответил вовремя", None
+        if self.proc and (not self.proc.is_alive() or time.monotonic() - self.last > 40):
+            self.close()
+        if self.proc is None:
+            self.stop = self.ctx.RawValue("b", 0)
+            self.channel, child = self.ctx.Pipe()
+            proc = self.ctx.Process(target=_uia_worker, args=(child, self.stop), daemon=True)
             try:
-                return receiver.recv()
-            except EOFError:
-                return "Поле сменилось или недоступно", None
+                proc.start()
+                self.proc = proc
+            except Exception:
+                self.channel.close()
+                raise
+            finally:
+                child.close()
+        self.stop.value = 0
+        cancelled.shared = self.stop
+        try:
+            if cancelled() or mouse_down():
+                self.last = time.monotonic()
+                return "Нажата другая клавиша или кнопка мыши", None
+            self.channel.send((target, expiry))
+            while not self.channel.poll(.008):
+                if mouse_down():
+                    self.stop.value = 1
+                if time.monotonic() >= expiry:
+                    self.close()
+                    return "Редактор не ответил вовремя", None
+            result = self.channel.recv()
+            self.last = time.monotonic()
+            return result
+        except (EOFError, OSError):
+            self.close()
+            return "Поле сменилось или недоступно", None
         finally:
-            proc.join(.08)
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(.25)
-            if not proc.is_alive():
-                proc.close()
-
-
-@contextmanager
-def _pipe(ctx):
-    receiver, sender = ctx.Pipe(duplex=False)
-    try:
-        yield receiver, sender
-    finally:
-        receiver.close()
-        sender.close()
+            cancelled.shared = None
 
 
 NATIVE = {"edit", "richedit20w", "richedit50w", "richeditd2dpt"}
@@ -306,6 +349,18 @@ class Edit:
         self.msg(
             0xC2, 1, c.addressof(b)
         )  # undoable EM_REPLACESEL only on bound control
+
+
+    def finish_word(self, old, target, new):
+        if self.read(*target) != new:
+            raise Unavailable()
+        current = self.selection()
+        if current not in (target, (sum(target), 0), old):
+            raise Unavailable()
+        self.select(old)  # explicitly place the caret, even if the range already collapsed
+        if self.selection() != old:
+            raise Unavailable()
+        self.d.follow_word(self.target, new)
 
 
 class NativeRanges:
@@ -551,57 +606,76 @@ class AutomationEdit:
         data = (self.prefix + self.after).encode("utf-16-le")
         return data[2*start:2*(start+length)].decode("utf-16-le")
 
-    def select(self, span):
-        self.check()
+    def replace_word(self, expected, original, value):
+        # Prepare everything before changing selection. Verify the exact range once
+        # between Select and SendInput, instead of querying the editor repeatedly.
+        if self.old[1] or self.pos != self.old or self.read(*expected) != original:
+            raise Unavailable()
         r = self.anchor.Clone()
         r.MoveEndpointByRange(self.start, r, self.end)
-        if span != self.old:
-            value = self.read(*span)
-            back = self.old[0] - span[0]
-            skip = back - span[1]
-            if (back <= 0 or skip < 0
-                    or r.MoveEndpointByUnit(self.start, self.char, -back) != -back
-                    or (skip and r.MoveEndpointByUnit(self.end, self.char, -skip) != -skip)
-                    or r.GetText(LIMIT + 1) != value):
-                raise Unavailable()
-        self.check()
-        self.check_input()
-        self.stage = "Не удалось выделить слово"
-        r.Select()
-        self.live, self.pos = r, span
-        self.check()
+        back = self.old[0] - expected[0]
+        skip = back - expected[1]
+        if (back <= 0 or skip < 0 or
+                r.MoveEndpointByUnit(self.start, self.char, -back) != -back or
+                (skip and r.MoveEndpointByUnit(self.end, self.char, -skip) != -skip) or
+                r.GetText(LIMIT + 1) != original):
+            raise Unavailable()
+        self._write(expected, original, value, r)
 
     def replace(self, expected, value):
+        self._write(expected, self.read(*expected), value)
+
+    def _write(self, expected, original, value, word=None):
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
             raise Unavailable()  # never send Tab, Return or other control keys
-        original = self.read(*expected)
         events = unicode_events(value)
         user = c.WinDLL("user32", use_last_error=True)
         # The parent waited for release. Reject a new modifier instead of waiting.
         if any(user.GetAsyncKeyState(k) & 0x8000 for k in (16, 17, 18, 91, 92)):
             raise Unavailable()
-        active = self.current()
-        if (self.pos != expected or not active.Compare(self.live)
-                or active.GetText(LIMIT + 1) != original):
-            raise Unavailable()
-        if self.d.focus() != self.target or time.monotonic() >= getattr(self, "expiry", float("inf")):
-            raise Unavailable()
-        self.check_input()
-        self.stage = "Windows не приняла ввод"
-        if user.SendInput(len(events), events, c.sizeof(Input)) != len(events):
-            raise Unavailable()
+        pointer = visible_pointer(user)
+        sent = 0
+        if word is not None:
+            self.check()
+            self.check_input()
+            word.Select()
+            self.live, self.pos = word, expected
+        try:
+            active = self.current()
+            if (self.pos != expected or not active.Compare(self.live)
+                    or active.GetText(LIMIT + 1) != original):
+                raise Unavailable()
+            if self.d.focus() != self.target or time.monotonic() >= getattr(self, "expiry", float("inf")):
+                raise Unavailable()
+            self.check_input()
+            self.stage = "Windows не приняла ввод"
+            sent = user.SendInput(len(events), events, c.sizeof(Input))
+            if sent != len(events):
+                raise Unavailable()
+        finally:
+            if word is not None and not sent:
+                self.undo_temporary_range(word, original)
         # Never retry input. Confirm the result before playing the success sound.
-        for _ in range(20):
-            time.sleep(.01)
+        for attempt in range(20):
+            if attempt:
+                time.sleep(.005)
             caret = self.current()
             self.stage = "Поле не подтвердило замену"
             if caret.CompareEndpoints(self.start, caret, self.end) != 0:
-                continue
+                if word is None or not caret.Compare(word) or caret.GetText(LIMIT + 1) != value:
+                    continue
+                caret = caret.Clone()
+                caret.MoveEndpointByRange(self.start, caret, self.end)
+                self.check_input()
+                caret.Select()
+                if not self.current().Compare(caret):
+                    raise Unavailable()
             result = caret.Clone()
             result.MoveEndpointByUnit(self.start, self.char, -len(value))
             if result.GetText(LIMIT + 1) == value:
                 self.live, self.pos = caret, (sum(expected), 0)
                 self.written = result
+                self.pointer = (user, pointer)
                 skip = self.old[0] - sum(expected)
                 if skip > 0:
                     suffix = caret.Clone()
@@ -614,11 +688,62 @@ class AutomationEdit:
         raise Unavailable()
 
 
+    def undo_temporary_range(self, word, original):
+        # Only undo our own still-intact selection, never a new caret.
+        try:
+            if self.d.mouse_down():
+                return
+            self.stop = None  # cleanup only, after a cancelled keystroke
+            if self.current().Compare(word) and word.GetText(LIMIT + 1) == original:
+                cursor = self.anchor.Clone()
+                cursor.MoveEndpointByRange(self.start, cursor, self.end)
+                cursor.Select()
+        except Exception:
+            pass
+
+    def finish_word(self, old, target, new):
+        cursor = self.live.Clone()
+        if old[0] != sum(target):
+            cursor = self.anchor.Clone()
+            cursor.MoveEndpointByRange(self.start, cursor, self.end)
+        self.check()
+        if self.written.GetText(LIMIT + 1) != new:
+            raise Unavailable()
+        self.check_input()
+        cursor.Select()
+        self.live, self.pos = cursor, old
+        self.check()
+        self.d.follow_word(self.target, new)
+        restore_pointer(*self.pointer)
+
     def restore_selection(self, span, value):
         self.check()
         if self.written.GetText(LIMIT + 1) == value:
             self.check()
             self.written.Select()
+            restore_pointer(*self.pointer)
+
+
+class CursorInfo(c.Structure):
+    _fields_ = [("size", w.DWORD), ("flags", w.DWORD), ("handle", w.HANDLE), ("point", w.POINT)]
+
+
+def visible_pointer(user):
+    info = CursorInfo()
+    info.size = c.sizeof(info)
+    if user.GetCursorInfo(c.byref(info)) and info.flags == 1:
+        return info.point.x, info.point.y
+
+
+def restore_pointer(user, before):
+    if before is None:
+        return
+    info = CursorInfo()
+    info.size = c.sizeof(info)
+    if (user.GetCursorInfo(c.byref(info)) and info.flags == 0
+            and before == (info.point.x, info.point.y)):
+        # Zero relative motion. Never warp the pointer or change ShowCursor's counter.
+        user.mouse_event(1, 0, 0, 0, 0)
 
 
 class Keyboard(c.Structure):

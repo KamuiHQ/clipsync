@@ -85,18 +85,22 @@ def correction(e, yo="`", on_done=None):
     new = converted(original, yo)
     if not new or new == original or units(original) != target[1]:
         return False
-    if target != old:
+    direct = not length and hasattr(e, "replace_word")
+    if direct:
+        e.replace_word(target, original, new)
+    elif target != old:
         if e.selection() != old or e.read(*target) != original:
             return False
         e.select(target)
-    try:
-        if e.selection() != target or e.read(*target) != original:
-            return False
-        e.replace(target, new)
-    except Unavailable:
-        if target != old and e.selection() == target and e.read(*target) == original:
-            e.select(old)
-        raise
+    if not direct:
+        try:
+            if e.selection() != target or e.read(*target) != original:
+                return False
+            e.replace(target, new)
+        except Unavailable:
+            if target != old and e.selection() == target and e.read(*target) == original:
+                e.select(old)
+            raise
     if length:
         # Some controls collapse selection after a write. Do not move a new caret.
         try:
@@ -107,8 +111,11 @@ def correction(e, yo="`", on_done=None):
                 e.select(target)
         except Exception:
             pass  # optional, never repeat an already completed write
-    elif old[0] != sum(target) and e.selection() == (sum(target), 0):
-        e.select(old)
+    else:
+        if hasattr(e, "finish_word"):
+            e.finish_word(old, target, new)
+        elif old[0] != sum(target) and e.selection() == (sum(target), 0):
+            e.select(old)
     if on_done:
         on_done("to_ru" if re.search("[A-Za-z]", original) else "to_en")
     return True
@@ -225,12 +232,6 @@ class EditCancellation:
         self.pressed = True
         if self.shared is not None:
             self.shared.value = 1
-
-    def share(self, ctx):
-        self.shared = ctx.RawValue("b", 0)
-        if self.pressed:
-            self.shared.value = 1
-        return self.shared
 
     def __call__(self):
         return self.pressed

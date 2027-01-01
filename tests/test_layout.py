@@ -50,9 +50,13 @@ class Text:
         self.writes += 1
 
 
-def observe_cancel(sender, target, stop, expiry):
-    sender.send(("cancelled" if stop.value else "missed", None))
-    sender.close()
+def echo_worker(channel, stop):
+    try:
+        while True:
+            target, expiry = channel.recv()
+            channel.send((os.getpid(), stop.value))
+    except EOFError:
+        channel.close()
 
 
 def stall_with_pipe(sender):
@@ -217,13 +221,18 @@ class Features(unittest.TestCase):
         def send(count, events, size):
             self.assertEqual([event.payload.key.flags for event in events], [4,6]*(count//2))
             value = "".join(chr(events[i].payload.key.scan) for i in range(0, count, 2))
+            previous = field.span
             field.replace(field.span, value)
+            if klass == "MozillaWindowClass" and not span:
+                field.select(previous)  # editor keeps the corrected word highlighted
             return count
 
         for src, span, out in [
             ("до ghbdtn vbh ещё", (3, 10), "до привет мир ещё"),
             ("до ghbdtn ", None, "до привет "),
             ("Руддщ", None, "Hello"),
+            ("ghbdtn", None, "привет"),
+            ("ghbdtn, ", None, "привет, "),
         ]:
             for klass, kind, pid in [
                 ("MozillaWindowClass", "Edit", 40),
@@ -246,6 +255,12 @@ class Features(unittest.TestCase):
                     self.assertEqual(field.text, out)
                     self.assertEqual(field.writes, 1)
                     self.assertEqual(field.span, span or (len(out), 0))
+                    if span:
+                        d.follow_word.assert_not_called()
+                    else:
+                        d.follow_word.assert_called_once()
+                        field.replace(field.span, " ")
+                        self.assertEqual(field.text, out + " ")
 
     def test_content_process_requires_actual_window(self):
         from layout_windows import AutomationEdit
@@ -463,32 +478,83 @@ class Features(unittest.TestCase):
             e.guard()
         d.focus.assert_not_called()
 
-    def test_worker_receives_cancel_during_startup(self):
-        from layout_windows import isolated_correction
+    def test_worker_reuse_and_cancel(self):
+        from layout_windows import EditWorker
         import multiprocessing as mp
         ctx = mp.get_context("spawn")
-        for early in (True, False):
-            signal = EditCancellation()
-            if early:
-                signal.set()
-            proxy = Mock(wraps=ctx)
-            def create(**kwargs):
-                signal.set()
-                return ctx.Process(target=observe_cancel, args=kwargs["args"], daemon=True)
-            proxy.Process.side_effect = create
-            self.assertEqual(isolated_correction((1,2,3,3), signal, lambda: False,
-                                                 context=proxy), ("cancelled", None))
+        proxy = Mock(wraps=ctx)
+        def create(**kwargs):
+            return ctx.Process(target=echo_worker, args=kwargs["args"], daemon=True)
+        proxy.Process.side_effect = create
+        worker = EditWorker(proxy)
+        self.addCleanup(worker.close)
+        first = worker.run((1,2,3,3), EditCancellation(), lambda: False)
+        signal = EditCancellation()
+        signal.set()
+        self.assertIsNone(worker.run((1,2,3,3), signal, lambda: False)[1])
+        self.assertEqual(first, worker.run((1,2,3,3), EditCancellation(), lambda: False))
+        self.assertEqual(proxy.Process.call_count, 1)
+        self.assertEqual(first[1], 0)
+
+    def test_worker_receives_cancel_during_startup(self):
+        from layout_windows import EditWorker
+        import multiprocessing as mp
+        ctx = mp.get_context("spawn")
+        proxy = Mock(wraps=ctx)
+        signal = EditCancellation()
+        def create(**kwargs):
+            signal.set()
+            return ctx.Process(target=echo_worker, args=kwargs["args"], daemon=True)
+        proxy.Process.side_effect = create
+        worker = EditWorker(proxy)
+        self.addCleanup(worker.close)
+        self.assertIsNone(worker.run((1,2,3,3), signal, lambda: False)[1])
+
+    def test_word_language_follows_output(self):
+        from layout_windows import Windows
+        target = (10,20,30,30)
+        for lang, word, switch in [("EN","привет",True),("RU","Hello",True),
+                                   ("RU","привет",False),("EN","Hello",False),
+                                   ("EN","!!!",False),(None,"Hello",False)]:
+            driver = Mock()
+            driver.focus.return_value = target
+            driver.sound_state.return_value = (10, 1, lang)
+            Windows.follow_word(driver, target, word)
+            self.assertEqual(driver.switch.called, switch)
+            driver.switch.reset_mock()
+            driver.focus.return_value = (11,20,30,30)
+            Windows.follow_word(driver, target, word)
+            driver.switch.assert_not_called()
+
+    def test_pointer_no_warp(self):
+        from layout_windows import restore_pointer
+        user = Mock()
+        user.GetCursorInfo.return_value = 1
+        restore_pointer(user, None)
+        restore_pointer(user, (1,2))
+        user.mouse_event.assert_not_called()
+        restore_pointer(user, (0,0))
+        user.mouse_event.assert_called_once_with(1, 0, 0, 0, 0)
+
+    def test_native_word_caret_before_space(self):
+        for suffix in ("", " ", ", "):
+            field = Text("привет"+suffix, (0,6))
+            field.d, field.target = Mock(), (1,2,3,3)
+            Edit.finish_word(field, (6+len(suffix),0), (0,6), "привет")
+            field.replace(field.span, " ")
+            self.assertEqual(field.text, "привет"+suffix+" ")
+            field.d.follow_word.assert_called_once_with(field.target, "привет")
 
     def test_worker_timeout_reaps_stalled_process(self):
         import multiprocessing as mp
-        from layout_windows import isolated_correction
+        from layout_windows import EditWorker
         context = mp.get_context("spawn")
         proxy = Mock(wraps=context)
         def stall(**kwargs):
             return context.Process(target=stall_with_pipe, args=(kwargs["args"][0],), daemon=True)
         proxy.Process.side_effect = stall
         before = {p.pid for p in mp.active_children()}
-        result, sound = isolated_correction((1,2,3,3), EditCancellation(), lambda: False, timeout=.1, context=proxy)
+        result, sound = EditWorker(proxy).run((1,2,3,3), EditCancellation(), lambda: False, timeout=.1)
         self.assertIn("вовремя", result)
         self.assertIsNone(sound)
         self.assertEqual({p.pid for p in mp.active_children()} - before, set())
@@ -499,7 +565,7 @@ class Features(unittest.TestCase):
         target = d.focus.return_value = (1,2,3,3)
         d.mouse_down.return_value = False
         d.capture.return_value = AutomationEdit(d, target)
-        with patch("layout_windows.isolated_correction") as worker:
+        with patch("layout_windows.EditWorker") as worker:
             self.assertIsNone(Windows.correct(d, target, 112)[1])
             worker.assert_not_called()
 
