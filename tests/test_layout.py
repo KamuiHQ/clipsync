@@ -221,6 +221,9 @@ class Features(unittest.TestCase):
         def send(count, events, size):
             self.assertEqual([event.payload.key.flags for event in events], [4,6]*(count//2))
             value = "".join(chr(events[i].payload.key.scan) for i in range(0, count, 2))
+            # Model an editor that maps Latin input back to Cyrillic under RU.
+            if not span and d.sound_state.return_value[2] == "RU" and value.isascii():
+                value = converted(value)
             previous = field.span
             field.replace(field.span, value)
             if klass == "MozillaWindowClass" and not span:
@@ -245,6 +248,16 @@ class Features(unittest.TestCase):
                     field = Text(src, span)
                     d = Mock()
                     d.focus.return_value = (10, 20, 30, 30)
+                    d.sound_state.return_value = (10, 1049, "RU") if src == "Руддщ" else (10, 1033, "EN")
+                    def switch(initial):
+                        self.assertEqual(field.span[1], 0)
+                        self.assertEqual(initial, (10, 1049, "RU"))
+                        d.sound_state.return_value = (10, 1033, "EN")
+                        return 1033
+                    d.switch.side_effect = switch
+                    def follow(target, value):
+                        d.sound_state.return_value = (10, 1033, "EN") if value.isascii() else (10, 1049, "RU")
+                    d.follow_word.side_effect = follow
                     d.name.side_effect = lambda h, buf, n: setattr(buf, "value", klass) or len(klass)
                     e = Windows.capture(d)
                     e.connect = connect
@@ -259,6 +272,19 @@ class Features(unittest.TestCase):
                         d.follow_word.assert_not_called()
                     else:
                         d.follow_word.assert_called_once()
+                        # Two more separate hotkey operations in the same editor.
+                        for expected in (src, out):
+                            e = Windows.capture(d)
+                            e.connect = connect
+                            with patch.object(ctypes, "WinDLL", create=True) as dll:
+                                dll.return_value.GetAsyncKeyState.return_value = 0
+                                dll.return_value.SendInput.side_effect = send
+                                self.assertTrue(correction(e))
+                            self.assertEqual(field.text, expected)
+                            self.assertEqual(field.span, (len(expected), 0))
+                        self.assertEqual(d.follow_word.call_count, 3)
+                        self.assertEqual(field.writes, 3)
+                        self.assertGreaterEqual(d.switch.call_count, 1)
                         field.replace(field.span, " ")
                         self.assertEqual(field.text, out + " ")
 
@@ -510,6 +536,25 @@ class Features(unittest.TestCase):
         self.addCleanup(worker.close)
         self.assertIsNone(worker.run((1,2,3,3), signal, lambda: False)[1])
 
+    def test_reverse_waits_for_layout_before_edit(self):
+        from layout_windows import AutomationEdit
+        d = Mock()
+        e = AutomationEdit(d, (10, 20, 30, 30))
+        e.check = Mock()
+        ru, en = (10, 1049, "RU"), (10, 1033, "EN")
+        d.sound_state.side_effect = [ru, ru, en]
+        d.switch.return_value = 1033
+        self.assertEqual(e.prepare_english("привет", "ghbdtn"), (ru, en))
+        d.switch.assert_called_once_with(ru)
+        d.sound_state.side_effect = [ru, (11, 1033, "EN")]
+        e._replace_word = Mock()
+        with self.assertRaises(Unavailable):
+            e.replace_word((0, 6), "привет", "ghbdtn")
+        e._replace_word.assert_not_called()
+        d.sound_state.side_effect = [en]
+        self.assertIsNone(e.prepare_english("привет", "ghbdtn"))
+        self.assertIsNone(e.prepare_english("ghbdtn", "привет"))
+
     def test_word_language_follows_output(self):
         from layout_windows import Windows
         target = (10,20,30,30)
@@ -613,6 +658,65 @@ class Features(unittest.TestCase):
                 for msg in (0x100,0x101):
                     callback(msg, SimpleNamespace(vkCode=0xA0))
                 self.assertEqual(controller.layout.fire.call_count, count)
+
+    def test_win_f1_three_taps_no_autorepeat(self):
+        from types import SimpleNamespace
+        from layout_tools import ModifierTap
+        import ctypes
+        ctl = app.UIController.__new__(app.UIController)
+        ctl.tap, ctl.recording = ModifierTap(), False
+        ctl.settings = {"correct_hotkey": dict(code="F1", mods=[], win=112, mac=122)}
+        ctl.layout = LayoutRuntime(lambda: ctl.settings, "win")
+        d = ctl.layout.driver = Mock()
+        d.focus.return_value = (10, 20, 30, 30)
+        field = Text("ghbdtn")
+        def edit(target, vk, extended, cancel):
+            self.assertEqual(vk, 112)
+            self.assertFalse(cancel())
+            self.assertTrue(correction(field))
+            return "ok", None
+        d.correct.side_effect = edit
+        keyboard = Mock()
+        with (patch.object(app, "MAC", False),
+              patch.dict(sys.modules, {"pynput": SimpleNamespace(keyboard=keyboard)}),
+              patch.object(ctypes, "windll", create=True) as dll):
+            dll.user32.GetAsyncKeyState.return_value = 0
+            ctl.start_hotkey(Mock())
+            callback = keyboard.Listener.call_args.kwargs["win32_event_filter"]
+            key = SimpleNamespace(vkCode=112, scanCode=59)
+            for expected in ("привет", "ghbdtn", "привет"):
+                callback(0x100, key)
+                callback(0x100, key)
+                callback(0x101, key)
+                self.assertTrue(ctl.layout.lock.acquire(timeout=1))
+                ctl.layout.lock.release()
+                self.assertEqual(ctl.layout.result, "ok")
+                self.assertEqual(field.text, expected)
+                self.assertEqual(field.span, (6,0))
+            self.assertEqual(field.writes, 3)
+
+    def test_win_physical_chord_survives_layout_change(self):
+        import ctypes
+        from types import SimpleNamespace
+        from layout_tools import ModifierTap
+        controller = app.UIController.__new__(app.UIController)
+        controller.tap = ModifierTap()
+        controller.recording = False
+        controller.settings = {"correct_hotkey": dict(code="Backquote", mods=["ctrl"], win=192, mac=50)}
+        controller.layout = Mock(cancel_edit=None)
+        keyboard = Mock()
+        with (patch.object(app, "MAC", False),
+              patch.dict(sys.modules, {"pynput": SimpleNamespace(keyboard=keyboard)}),
+              patch.object(ctypes, "windll", create=True) as dll):
+            dll.user32.GetAsyncKeyState.side_effect = lambda vk: 0x8000 if vk == 17 else 0
+            controller.start_hotkey(Mock())
+            callback = keyboard.Listener.call_args.kwargs["win32_event_filter"]
+            for idx, (down, up) in enumerate([(192, 226), (192, 192), (226, 192), (226, 226)], 1):
+                key = SimpleNamespace(vkCode=down, scanCode=0x29)
+                callback(0x100, key)
+                callback(0x100, key)
+                callback(0x101, SimpleNamespace(vkCode=up, scanCode=0x29))
+                self.assertEqual(controller.layout.fire.call_count, idx)
 
     def test_windows_native_provider_without_dotnet(self):
         from layout_windows import AutomationEdit

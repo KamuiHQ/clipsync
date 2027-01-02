@@ -75,7 +75,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.8.2"
+VERSION = "1.8.3"
 
 DEFAULT_SETTINGS = {
     "autostart": True,
@@ -1852,9 +1852,13 @@ class UIController:
             def win_filter(msg, data):
                 nonlocal gesture_start
                 vk = data.vkCode
+                # Key-up can arrive under the new layout. Pair it with the
+                # physical key-down even when Windows reports another VK.
+                scan = getattr(data, "scanCode", 0)
+                physical = (scan, getattr(data, "flags", 0) & 1) if scan else (0, vk)
                 # Ignore releases and our own Unicode output (VK_PACKET).
                 pending = self.layout.cancel_edit
-                if (pending is not None and msg in (0x0100, 0x0104) and vk not in held
+                if (pending is not None and msg in (0x0100, 0x0104) and physical not in held
                         and not (vk == 0xE7 and getattr(data, "flags", 0) & 0x10)):
                     pending.set()
                 if vk in modkeys:
@@ -1872,7 +1876,7 @@ class UIController:
                 if msg in (0x0100, 0x0104):
                     self.tap.cancel()
                 if msg in (0x0101, 0x0105):
-                    held.discard(vk)
+                    held.discard(physical)
                 elif msg in (0x0100, 0x0104):
                     if not any((self.settings.get(k) or {}).get("win") in (vk, 0xC0 if data.scanCode == 0x29 else vk)
                                for k in ("hotkey", "correct_hotkey", "layout_hotkey")):
@@ -1887,8 +1891,8 @@ class UIController:
                         on_hotkey()
                         self.listener.suppress_event()
                     elif action:
-                        if vk not in held:
-                            held.add(vk)
+                        if physical not in held:
+                            held.add(physical)
                             self.layout.fire(action)
                         self.listener.suppress_event()
                 # No pynput translation/callback is needed after filtering.

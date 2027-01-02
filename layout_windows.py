@@ -104,7 +104,8 @@ class Windows:
         for handle in installed[:self.layouts(count, installed)]:
             if handle and handle & 0x3ff == target:
                 if initial == self.sound_state():
-                    self.post(initial[0], 0x0050, 0, handle)
+                    if self.post(initial[0], 0x0050, 0, handle):
+                        return handle
                 return
 
     def follow_word(self, target, value):
@@ -606,7 +607,46 @@ class AutomationEdit:
         data = (self.prefix + self.after).encode("utf-16-le")
         return data[2*start:2*(start+length)].decode("utf-16-le")
 
+    def prepare_english(self, original, value):
+        # Some editors interpret Latin input in the active layout. Switch
+        # before selecting anything and wait for the target thread to agree.
+        if not re.search("[А-Яа-яЁё]", original) or not re.search("[A-Za-z]", value):
+            return None
+        initial = self.d.sound_state()
+        if not initial or initial[0] != self.target[0] or initial[2] != "RU":
+            return None
+        self.check()
+        handle = self.d.switch(initial)
+        if not handle:
+            return None  # No English layout installed. Unicode can still work.
+        until = min(time.monotonic() + .18, getattr(self, "expiry", float("inf")))
+        while True:
+            self.check_input()
+            state = self.d.sound_state()
+            if state == (initial[0], handle, "EN"):
+                return initial, state
+            if state != initial or time.monotonic() >= until:
+                self.stage = "Не удалось подтвердить английскую раскладку"
+                raise Unavailable()
+            time.sleep(.004)
+
     def replace_word(self, expected, original, value):
+        switched = self.prepare_english(original, value)
+        self.input_started = False
+        try:
+            self._replace_word(expected, original, value, switched)
+        except Exception:
+            if switched and not self.input_started:
+                initial, state = switched
+                try:
+                    self.check_input()
+                    if self.d.focus() == self.target and self.d.sound_state() == state:
+                        self.d.post(initial[0], 0x0050, 0, initial[1])
+                except Exception:
+                    pass
+            raise
+
+    def _replace_word(self, expected, original, value, switched):
         # Prepare everything before changing selection. Verify the exact range once
         # between Select and SendInput, instead of querying the editor repeatedly.
         if self.old[1] or self.pos != self.old or self.read(*expected) != original:
@@ -620,12 +660,12 @@ class AutomationEdit:
                 (skip and r.MoveEndpointByUnit(self.end, self.char, -skip) != -skip) or
                 r.GetText(LIMIT + 1) != original):
             raise Unavailable()
-        self._write(expected, original, value, r)
+        self._write(expected, original, value, r, switched)
 
     def replace(self, expected, value):
         self._write(expected, self.read(*expected), value)
 
-    def _write(self, expected, original, value, word=None):
+    def _write(self, expected, original, value, word=None, switched=None):
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
             raise Unavailable()  # never send Tab, Return or other control keys
         events = unicode_events(value)
@@ -648,8 +688,12 @@ class AutomationEdit:
             if self.d.focus() != self.target or time.monotonic() >= getattr(self, "expiry", float("inf")):
                 raise Unavailable()
             self.check_input()
+            if switched and self.d.sound_state() != switched[1]:
+                self.stage = "Язык ввода изменился во время исправления"
+                raise Unavailable()
             self.stage = "Windows не приняла ввод"
             sent = user.SendInput(len(events), events, c.sizeof(Input))
+            self.input_started = bool(sent)
             if sent != len(events):
                 raise Unavailable()
         finally:
@@ -672,7 +716,10 @@ class AutomationEdit:
                     raise Unavailable()
             result = caret.Clone()
             result.MoveEndpointByUnit(self.start, self.char, -len(value))
-            if result.GetText(LIMIT + 1) == value:
+            actual = result.GetText(LIMIT + 1)
+            if actual == original:
+                self.stage = "Редактор оставил исходное слово"
+            if actual == value:
                 self.live, self.pos = caret, (sum(expected), 0)
                 self.written = result
                 self.pointer = (user, pointer)
