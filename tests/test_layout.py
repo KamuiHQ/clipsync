@@ -169,6 +169,51 @@ class Features(unittest.TestCase):
             e.current()
         r.GetText.assert_not_called()
 
+    def test_late_selection_accepts_only_requested_range(self):
+        from layout_windows import AutomationEdit
+        editor = AutomationEdit(Mock(), (10,20,30,30))
+        old, word, other = Mock(), Mock(), Mock()
+        for item in (old, word, other):
+            item.Compare.side_effect = lambda rhs, item=item: rhs is item
+        editor.current = Mock(side_effect=[old, None, word])
+        self.assertIs(editor.wait_range(word, old), word)
+        editor.current = Mock(side_effect=[other, word])
+        with self.assertRaises(Unavailable):
+            editor.wait_range(word, old)
+        self.assertEqual(editor.current.call_count, 1)
+        editor.current = Mock(side_effect=[old, Unavailable(), word])
+        with self.assertRaises(Unavailable):
+            editor.wait_range(word, old)
+        self.assertEqual(editor.current.call_count, 2)
+        editor.current = Mock(return_value=old)
+        with patch("layout_windows.time.monotonic", side_effect=[0, .13]):
+            with self.assertRaises(Unavailable):
+                editor.wait_range(word, old)
+        word.Select.assert_not_called()
+
+    def test_selection_cleanup_preserves_user_changes(self):
+        from layout_windows import AutomationEdit
+        driver = Mock()
+        editor = AutomationEdit(driver, (10,20,30,30))
+        editor.start, editor.end = 0, 1
+        editor.anchor = Mock()
+        active, word = Mock(), Mock()
+        editor.current = Mock(return_value=active)
+        select = editor.anchor.Clone.return_value.Select
+        for same, text in [(False, "qwerqwer"), (True, "different")]:
+            active.Compare.return_value = same
+            active.GetText.return_value = text
+            editor.undo_temporary_range(word, "qwerqwer")
+            select.assert_not_called()
+        active.GetText.return_value = "qwerqwer"
+        editor.stop = Mock(value=1)
+        editor.undo_temporary_range(word, "qwerqwer")
+        select.assert_not_called()
+        editor.stop.value = 0
+        driver.mouse_down.return_value = False
+        editor.undo_temporary_range(word, "qwerqwer")
+        select.assert_called_once()
+
     def test_uia_replacement(self):
         from layout_windows import Windows
         import ctypes
@@ -201,6 +246,10 @@ class Features(unittest.TestCase):
                 return field.text[slice(*self.p)][:n]
 
             def Select(self):
+                if klass == "MozillaWindowClass" and not span:
+                    # Selection is applied, but accessibility reports the old state
+                    # for two reads. Even cleanup on a single retry would miss it.
+                    field.pending = [field.span, field.span]
                 field.select((self.p[0], self.p[1] - self.p[0]))
 
         def connect():
@@ -216,7 +265,10 @@ class Features(unittest.TestCase):
             host.NativeWindowHandle, host.ProcessId = 10, 30
             e.element.GetCurrentPropertyValue.return_value = False
             e.element.GetCurrentPattern.return_value.Current.IsReadOnly = False
-            e.provider.GetSelection.side_effect = lambda: [Span(field.span[0], sum(field.span))]
+            def selection():
+                state = field.pending.pop(0) if getattr(field, "pending", None) else field.span
+                return [Span(state[0], sum(state))]
+            e.provider.GetSelection.side_effect = selection
 
         def send(count, events, size):
             self.assertEqual([event.payload.key.flags for event in events], [4,6]*(count//2))
@@ -235,6 +287,7 @@ class Features(unittest.TestCase):
             ("до ghbdtn ", None, "до привет "),
             ("Руддщ", None, "Hello"),
             ("ghbdtn", None, "привет"),
+            ("qwerqwer", None, "йцукйцук"),
             ("ghbdtn, ", None, "привет, "),
         ]:
             for klass, kind, pid in [

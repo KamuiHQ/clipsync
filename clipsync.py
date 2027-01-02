@@ -75,7 +75,7 @@ ANNOUNCE_SECONDS = 3
 PEER_TIMEOUT = 15
 MSG_TTL = 300
 
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 
 DEFAULT_SETTINGS = {
     "autostart": True,

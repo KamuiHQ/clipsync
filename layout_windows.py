@@ -531,7 +531,7 @@ class AutomationEdit:
             if password != False or self.element.GetCurrentPattern(self.value_pattern).Current.IsReadOnly != False:
                 raise Unavailable()
 
-    def current(self):
+    def current(self, allow_empty=False):
         self.guard()
         self.stage = "Поле не вернуло выделение или активный курсор"
         try:
@@ -539,6 +539,8 @@ class AutomationEdit:
         except Unavailable:
             self.stage = "Выделено несколько фрагментов"
             raise
+        if allow_empty and not spans:
+            return None
         if len(spans) != 1:
             raise Unavailable()
         span = spans[0]
@@ -554,6 +556,23 @@ class AutomationEdit:
             raise Unavailable()
         self.stage = "Не удалось прочитать диапазон текста"
         return span
+
+    def wait_range(self, requested, previous):
+        """UIA may still report the previous selection after Select returns.
+        Poll only the read, never repeat Select or SendInput."""
+        deadline = min(time.monotonic() + .12, getattr(self, "expiry", float("inf")))
+        while True:
+            active = self.current(allow_empty=True)
+            if active is not None:
+                if active.Compare(requested):
+                    return active
+                if not active.Compare(previous):
+                    self.stage = "Выделение или курсор изменились"
+                    raise Unavailable()
+            if time.monotonic() >= deadline:
+                self.stage = "Редактор не подтвердил положение курсора или выделение"
+                raise Unavailable()
+            time.sleep(.004)
 
     def check(self):
         if not self.current().Compare(self.live):
@@ -678,10 +697,14 @@ class AutomationEdit:
         if word is not None:
             self.check()
             self.check_input()
-            word.Select()
-            self.live, self.pos = word, expected
+            previous = self.live.Clone()
         try:
-            active = self.current()
+            if word is not None:
+                word.Select()
+                active = self.wait_range(word, previous)
+                self.live, self.pos = word, expected
+            else:
+                active = self.current()
             if (self.pos != expected or not active.Compare(self.live)
                     or active.GetText(LIMIT + 1) != original):
                 raise Unavailable()
@@ -703,17 +726,19 @@ class AutomationEdit:
         for attempt in range(20):
             if attempt:
                 time.sleep(.005)
-            caret = self.current()
+            caret = self.current(allow_empty=True)
             self.stage = "Поле не подтвердило замену"
+            if caret is None:
+                continue
             if caret.CompareEndpoints(self.start, caret, self.end) != 0:
                 if word is None or not caret.Compare(word) or caret.GetText(LIMIT + 1) != value:
                     continue
+                highlighted = caret
                 caret = caret.Clone()
                 caret.MoveEndpointByRange(self.start, caret, self.end)
                 self.check_input()
                 caret.Select()
-                if not self.current().Compare(caret):
-                    raise Unavailable()
+                self.wait_range(caret, highlighted)
             result = caret.Clone()
             result.MoveEndpointByUnit(self.start, self.char, -len(value))
             actual = result.GetText(LIMIT + 1)
@@ -732,21 +757,24 @@ class AutomationEdit:
                     else:
                         raise Unavailable()
                 return
+        if word is not None:
+            self.undo_temporary_range(word, original)
         raise Unavailable()
-
 
     def undo_temporary_range(self, word, original):
         # Only undo our own still-intact selection, never a new caret.
         try:
-            if self.d.mouse_down():
-                return
-            self.stop = None  # cleanup only, after a cancelled keystroke
-            if self.current().Compare(word) and word.GetText(LIMIT + 1) == original:
+            stage = self.stage
+            active = self.current()
+            if active.Compare(word) and active.GetText(LIMIT + 1) == original:
                 cursor = self.anchor.Clone()
                 cursor.MoveEndpointByRange(self.start, cursor, self.end)
+                self.check_input()
                 cursor.Select()
         except Exception:
             pass
+        finally:
+            self.stage = stage
 
     def finish_word(self, old, target, new):
         cursor = self.live.Clone()
@@ -757,7 +785,9 @@ class AutomationEdit:
         if self.written.GetText(LIMIT + 1) != new:
             raise Unavailable()
         self.check_input()
-        cursor.Select()
+        if not cursor.Compare(self.live):
+            cursor.Select()
+            self.wait_range(cursor, self.live)
         self.live, self.pos = cursor, old
         self.check()
         self.d.follow_word(self.target, new)

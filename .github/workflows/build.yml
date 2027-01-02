@@ -198,7 +198,7 @@ jobs:
             --notes "Mac: открой .dmg и перетащи ClipSync в «Программы». Windows: запусти ClipSync-Setup.exe." \
             $( [[ "$TAG" == latest ]] && echo --prerelease )
           VERSION=$(python3 -c 'import json; print(json.load(open("out/latest.json"))["version"])')
-          if [[ "$TAG" == latest && "$VERSION" == 1.8.3 ]] && ! gh release view v1.8.3 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create v1.8.3 out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "ClipSync 1.8.3" --notes "Windows. При обратном исправлении последнего слова в браузере ClipSync теперь переключается на английскую раскладку до ввода текста. Улучшена обработка повторных нажатий горячей клавиши при смене языка."
+          if [[ "$TAG" == latest && "$VERSION" == 1.8.4 ]] && ! gh release view v1.8.4 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create v1.8.4 out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "ClipSync 1.8.4" --notes "Windows. Исправлена ситуация, когда первое нажатие горячей клавиши только выделяло слово. ClipSync дожидается подтверждения выделения от редактора и отправляет текст один раз. Ручное выделение сохраняется."
           fi
